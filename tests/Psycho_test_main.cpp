@@ -9,6 +9,7 @@
 #include "../runtime/settings/Psycho_settings.hpp"
 #include "../runtime/vault/Psycho_vault_service.hpp"
 #include "../engine/Psycho_encoding.hpp"
+#include "../platform/Psycho_dns.hpp"
 #include "../platform/Psycho_vault.hpp"
 #include "../platform/Psycho_spell.hpp"
 #include "Psycho_image_fixtures.hpp"
@@ -2984,6 +2985,91 @@ int main() {
     local_scheme.host = "";
     local_scheme.path = "/etc/passwd";
     CHECK(policy_blocks(policy, local_scheme, reason));
+  }
+  // ---- P4/S100: name resolution policy, with a fake system resolver so nothing touches the network.
+  {
+    IpAddress ip;
+    auto lit = [&](const char *text) { return parse_ip_literal(text, ip); };
+    CHECK(lit("192.168.1.10") && !ip.v6 && ip.text == "192.168.1.10");
+    CHECK(!lit("256.1.1.1") && !lit("1.2.3") && !lit("1.2.3.4.5") && !lit("01.2.3.4") && !lit("1.2.3.04") && !lit("a.b.c.d"));
+    CHECK(lit("::1") && ip.v6 && ip.text == "::1");
+    CHECK(lit("::") && ip.text == "::");
+    CHECK(lit("[2001:DB8:0:0:0:0:0:1]") && ip.text == "2001:db8::1");
+    CHECK(lit("2001:0db8:0000:0000:0001:0000:0000:0001") && ip.text == "2001:db8::1:0:0:1");  // the longest zero run is compressed, the first on a tie
+    CHECK(lit("::ffff:1.2.3.4") && ip.text == "::ffff:102:304");
+    CHECK(lit("1:2:3:4:5:6:7:8") && ip.text == "1:2:3:4:5:6:7:8");
+    CHECK(lit("1::") && ip.text == "1::");
+    CHECK(!lit(":::") && !lit("1::2::3") && !lit("12345::1") && !lit("1:2:3:4:5:6:7") && !lit("1:2:3:4:5:6:7:8:9") &&
+          !lit("fe80::1%eth0") && !lit(":1:2:3:4:5:6:7") && !lit("1:2:3:4:5:6:7:") && !lit("g::1") && !lit("localhost") && !lit(""));
+    std::string why;
+    CHECK(valid_host_name("example.com", why) && valid_host_name("a-b.c_d.example.", why) && valid_host_name("xn--bcher-kva.example", why));
+    CHECK(!valid_host_name("", why) && !valid_host_name("a..b", why) && !valid_host_name("-a.com", why) && !valid_host_name("a-.com", why) &&
+          !valid_host_name("exa mple.com", why) && !valid_host_name(std::string(64, 'a') + ".com", why) &&
+          !valid_host_name(std::string(260, 'a'), why) && !valid_host_name("bad\x01.com", why));
+
+    HostsFile hosts;
+    hosts.parse("# a comment\n127.0.0.1 localhost LocalHost.localdomain # trailing\n::1 localhost\n\n10.0.0.5   intranet.test\nnot-an-ip bogus.test\n10.0.0.6 bad..name ok.test\n");
+    CHECK(hosts.lookup("LOCALHOST").size() == 2 && hosts.lookup("localhost.localdomain").size() == 1);
+    CHECK(hosts.lookup("intranet.test").size() == 1 && hosts.lookup("intranet.test.")[0].text == "10.0.0.5");
+    CHECK(hosts.lookup("bogus.test").empty() && hosts.lookup("ok.test").size() == 1 && hosts.lookup("missing.test").empty());
+
+    uint64_t clock = 1000;
+    int system_calls = 0;
+    std::map<std::string, std::vector<IpAddress>> zone;
+    zone["dual.test"] = {{false, "1.1.1.1"}, {false, "1.1.1.2"}, {true, "2001:db8::1"}, {true, "2001:db8::2"}};
+    zone["v4.test"] = {{false, "9.9.9.9"}};
+    DnsResolver::Seams seams;
+    seams.now_ms = [&] { return clock; };
+    seams.system = [&](const std::string &name, std::vector<IpAddress> &out, DnsFailure &failure) {
+      ++system_calls;
+      if (name == "slow.test") { failure = {"dns.timeout", "timed out"}; return false; }
+      const auto found = zone.find(name);
+      if (found == zone.end()) { failure = {"dns.not-found", "no such name"}; return false; }
+      out = found->second;
+      return true;
+    };
+    DnsResolver resolver(seams);
+    std::vector<IpAddress> out;
+    DnsFailure failure;
+    // A literal and a hosts entry never reach the system resolver.
+    CHECK(resolver.resolve("10.1.2.3", out, failure) && out.size() == 1 && system_calls == 0);
+    resolver.set_hosts(hosts);
+    CHECK(resolver.resolve("intranet.test", out, failure) && out[0].text == "10.0.0.5" && system_calls == 0);
+    // Families alternate so one dead family costs one attempt (the answer started with IPv4).
+    CHECK(resolver.resolve("Dual.Test", out, failure) && out.size() == 4 && !out[0].v6 && out[1].v6 && !out[2].v6 && out[3].v6 && system_calls == 1);
+    // A second ask is served from the cache until the TTL passes.
+    CHECK(resolver.resolve("dual.test", out, failure) && system_calls == 1);
+    clock += 59000;
+    CHECK(resolver.resolve("dual.test", out, failure) && system_calls == 1);
+    clock += 2000;
+    CHECK(resolver.resolve("dual.test", out, failure) && system_calls == 2);
+    // A failure is remembered briefly (negative cache), then asked again.
+    CHECK(!resolver.resolve("gone.test", out, failure) && failure.code == "dns.not-found" && system_calls == 3);
+    CHECK(!resolver.resolve("gone.test", out, failure) && failure.code == "dns.not-found" && system_calls == 3);
+    clock += 11000;
+    CHECK(!resolver.resolve("gone.test", out, failure) && system_calls == 4);
+    // A timeout says nothing about the name, so it is not cached.
+    CHECK(!resolver.resolve("slow.test", out, failure) && failure.code == "dns.timeout" && system_calls == 5);
+    CHECK(!resolver.resolve("slow.test", out, failure) && system_calls == 6);
+    // Bad names fail before any lookup.
+    CHECK(!resolver.resolve("bad..name", out, failure) && failure.code == "dns.invalid-name" && system_calls == 6);
+    // A proxied name is never resolved here.
+    const int before = system_calls;
+    CHECK(!resolver.resolve_for_connection("secret.example", true, out, failure) && failure.code == "dns.remote" && system_calls == before);
+    CHECK(resolver.resolve_for_connection("v4.test", false, out, failure) && out[0].text == "9.9.9.9");
+    // Preferences.
+    DnsPolicy v6_only; v6_only.preference = AddressPreference::IPv6Only;
+    resolver.set_policy(v6_only);
+    CHECK(resolver.resolve("dual.test", out, failure) && out.size() == 2 && out[0].v6 && out[1].v6);
+    CHECK(!resolver.resolve("v4.test", out, failure) && failure.code == "dns.no-address");
+    CHECK(!resolver.resolve("1.2.3.4", out, failure) && failure.code == "dns.no-address");
+    DnsPolicy prefer6; prefer6.preference = AddressPreference::PreferIPv6;
+    resolver.set_policy(prefer6);
+    CHECK(resolver.resolve("dual.test", out, failure) && out.size() == 4 && out[0].v6 && out[1].v6 && !out[2].v6 && !out[3].v6);
+    DnsPolicy small; small.max_entries = 2;
+    resolver.set_policy(small);
+    resolver.resolve("dual.test", out, failure); resolver.resolve("v4.test", out, failure); resolver.resolve("gone2.test", out, failure);
+    CHECK(resolver.cached() <= 2);
   }
   // ---- P4/S102: content decoding. Vectors were produced by Python's zlib; the decoders are my own.
   {
