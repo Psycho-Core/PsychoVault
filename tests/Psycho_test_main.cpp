@@ -8,6 +8,7 @@
 #include "../platform/Psycho_sandbox.hpp"
 #include "../runtime/settings/Psycho_settings.hpp"
 #include "../runtime/vault/Psycho_vault_service.hpp"
+#include "../engine/Psycho_encoding.hpp"
 #include "../platform/Psycho_vault.hpp"
 #include "../platform/Psycho_spell.hpp"
 #include "Psycho_image_fixtures.hpp"
@@ -316,6 +317,8 @@ struct LoopbackProxy {
   // lets me make the next hop a different host, which is what the cookie and referer
   // rules are about.
   std::string location = "/moved";
+  // A Content-Encoding header to send with the reply, and the Accept-Encoding the client asked for.
+  std::string content_encoding;
   std::thread worker;
   // Each entry is the body of one reply, and `statuses` holds the matching status
   // lines, so I can serve a redirect and then the page behind it.
@@ -450,6 +453,7 @@ struct LoopbackProxy {
           text += "Location: " + location + "\r\nContent-Length: 0\r\n";
         else
           text += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        if (!content_encoding.empty()) text += "Content-Encoding: " + content_encoding + "\r\n";
         text += "Connection: close\r\n\r\n" + body;
         write_all(text.data(), text.size());
         shutdown(client, 2);
@@ -474,6 +478,23 @@ static pv::Bytes pvkdf(const char *password, const char *salt, uint32_t iteratio
   return pv::pbkdf2_sha256(pv::Bytes(password, password + std::strlen(password)),
                            pv::Bytes(salt, salt + std::strlen(salt)), iterations);
 }
+// Generated vectors for the content-decoding tests (made with Python's zlib; the decoders are my own).
+static const char *const kVec_hello_fixed_gzip = "1f8b08000000000002ffcb48cdc9c957c84090008088f9e511000000";
+static const char *const kVec_stored_zlib = "7801011100eeff73746f72656420626c6f636b20646174613bcd0677";
+static const char *const kVec_dynamic_gzip = "1f8b08000000000002ff85565b6e84300cbc0ada0bf402b4774917da22b1ec6a61ab1ebf529c909989033f3c12c78cc7639b619cb7d03dc7edf55cbaafd772dda6fbd27d87db2d74fd30fd7ee4bdeb1cd6f5fdf277c90b9f633918e6c74f0093f1b14ef31d1c0ef133762d66fbf6fe50f6fab7f875436207ed79b74d16f6ed88c60c085346c26f5530c917dfaac89196f841f36acbc5ccd0e66f2567f2aa51641cbcc9e8d29bb9ef21f8ec3b19204c7585c91b30f7d947be478b78298195a7b8014450b61814730ab431225b3b64a3a12a2fd105bd4adbf613879c1a6102833124784d2453708eb239a07dd985268c1dcaa84d0a0ac3a3d3db21e160c4508f10bb10558c28b1f682deea03423d014519e3b38b4168aa65661e1a12cacb585a94e04a4f0845db9a9d8412a142ab83b76d802ce828608e034a9080712738914e9564b763712f22156193d651a022d7fee79f3a933750264280ce8602544a292634941e2733875326aefdc9841d17955545a665849142bcdc43907aaf71b5261d374d3eaf29f3e352d520898800742de304160fff04aa0e005cba139babc32b6e2c6b4931291b1576d41d1b2a270570e5f8edb5314e7068d9b55224c90c0788339ab179558e24499c1ea4a53f9d6c2a14142bb1e19e6efd5854ff5f823805f20ffcf2bff6da0a0000";
+static const char *const kVec_dynamic_zlib = "789c85565b7283300cbc0a930bf402b477a181b69921241348a7c7ef8c65e3dd954c7e78d8b258ad5612e3346f43f798b6e763e9be9ecb79bbdc96ee7bb85e87ae1f2fbf1f65ef3c0febfa7efa3b9585cfa91e1ce6fbcf0026d37dbdcc377038a6cfd8b59aeddbfb43ddebdfd2d70d891db4e7dd365bd8b7131a33204c0509bfb960b22fbeb9c89196f441f36acbd5ccd0966f6567f2aa51141cbcc9e8f29bb9ef21f8e23b1b204c7585c91b31f7c547b9278b74a981d5a7b4014450b61814730ab431225b3b64a3a1aa28d115bd4adbf633879c1a610283312478cd24537081b239a07d3984268c1dcaa84d0a0a23a233da21e160c4508f10bb10558d28b1f682defc01a19e80a28cf139c42034799999878684ca32961625d8e909a1685bb393502254683e78db06c8828e02e638a0040918778217d271490e3b16f722521136691d052a72ed7ff1a957f206ca4408d0d950804a29c58486d2e364e670cac4753c99b0e3a2b25c645a461829c4cb3d04a98f1a576bd271d3e4f39ab2382e550d92880840d7324e60f1f04fc07500e0329cd85c1d517163594b8a49d9a8b0a3eed8503929802b276eaf8d718243cbae4e9124331c20c168c6e6e51c4992383d480b759a70b2a95050acc44678baf563e1febf04710ee41f01f8d568";
+static const char *const kVec_dynamic_raw = "85565b6e84300cbc0ada0bf402b4774917da22b1ec6a61ab1ebf529c909989033f3c12c78cc7639b619cb7d03dc7edf55cbaafd772dda6fbd27d87db2d74fd30fd7ee4bdeb1cd6f5fdf277c90b9f633918e6c74f0093f1b14ef31d1c0ef133762d66fbf6fe50f6fab7f875436207ed79b74d16f6ed88c60c085346c26f5530c917dfaac89196f841f36acbc5ccd0e66f2567f2aa51641cbcc9e8d29bb9ef21f8ec3b19204c7585c91b30f7d947be478b78298195a7b8014450b61814730ab431225b3b64a3a12a2fd105bd4adbf613879c1a6102833124784d2453708eb239a07dd985268c1dcaa84d0a0ac3a3d3db21e160c4508f10bb10558c28b1f682deea03423d014519e3b38b4168aa65661e1a12cacb585a94e04a4f0845db9a9d8412a142ab83b76d802ce828608e034a9080712738914e9564b763712f22156193d651a022d7fee79f3a933750264280ce8602544a292634941e2733875326aefdc9841d17955545a665849142bcdc43907aaf71b5261d374d3eaf29f3e352d520898800742de304160fff04aa0e005cba139babc32b6e2c6b4931291b1576d41d1b2a270570e5f8edb5314e7068d9b55224c90c0788339ab179558e24499c1ea4a53f9d6c2a14142bb1e19e6efd5854ff5f823805f20f";
+static const char *const kVec_two_members = "1f8b08000000000002ff4bcb2c2a2e510000fc7af11c060000001f8b08000000000002ff2b4e4dcecf4b010069111fb606000000";
+static const char *const kVec_empty_gzip = "1f8b08000000000002ff03000000000000000000";
+static const char *const kVec_bomb = "1f8b08000000000002ffedc13101000000c2a0f54f6d067fa00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080d7007b58e05c400d0300";
+static const char *const kVec_dyn_plain = "64656c74612072657475726e2066756e6374696f6e2067616d6d61203c6469763e2072657475726e20636c6173733d2278222072657475726e20626574612072657475726e20616c70686120636c6173733d22782220657073696c6f6e2066756e6374696f6e2064656c74612064656c746120636c6173733d2278222066756e6374696f6e2066756e6374696f6e20636c6173733d227822203c2f6469763e2067616d6d612064656c74612067616d6d612066756e6374696f6e203c2f6469763e20616c70686120626574612067616d6d612072657475726e20616c70686120657073696c6f6e20616c70686120657073696c6f6e20636c6173733d2278222072657475726e203c2f6469763e203c2f6469763e203c2f6469763e2072657475726e20636c6173733d2278222067616d6d61203c6469763e206265746120616c7068612067616d6d6120636c6173733d2278222064656c746120657073696c6f6e203c2f6469763e20657073696c6f6e203c2f6469763e2066756e6374696f6e203c2f6469763e2072657475726e203c6469763e2066756e6374696f6e2072657475726e203c2f6469763e2072657475726e2064656c7461203c6469763e20616c70686120657073696c6f6e2072657475726e2067616d6d61203c6469763e2066756e6374696f6e2072657475726e2072657475726e20626574612064656c74612072657475726e20657073696c6f6e20657073696c6f6e2062657461206265746120636c6173733d22782220636c6173733d2278222062657461203c6469763e2062657461203c2f6469763e2067616d6d6120616c70686120657073696c6f6e203c2f6469763e203c2f6469763e206265746120616c7068612072657475726e2072657475726e20616c706861203c2f6469763e2072657475726e203c6469763e2066756e6374696f6e20657073696c6f6e2066756e6374696f6e2064656c746120616c70686120657073696c6f6e20616c706861206265746120626574612072657475726e2066756e6374696f6e20616c7068612064656c7461203c2f6469763e20657073696c6f6e2072657475726e20657073696c6f6e2067616d6d6120616c706861203c6469763e203c6469763e203c6469763e2067616d6d61203c2f6469763e203c2f6469763e20636c6173733d2278222066756e6374696f6e203c2f6469763e2072657475726e2066756e6374696f6e20626574612072657475726e2066756e6374696f6e20657073696c6f6e203c2f6469763e2064656c746120657073696c6f6e203c2f6469763e20657073696c6f6e2066756e6374696f6e20657073696c6f6e2066756e6374696f6e203c6469763e20616c706861203c2f6469763e2072657475726e203c6469763e20616c706861203c2f6469763e2072657475726e2072657475726e2067616d6d6120616c706861203c6469763e20636c6173733d227822203c6469763e203c6469763e2072657475726e20657073696c6f6e20636c6173733d22782220616c7068612072657475726e20616c70686120616c706861203c6469763e20657073696c6f6e20636c6173733d22782220657073696c6f6e2072657475726e2072657475726e203c6469763e2067616d6d61203c6469763e2067616d6d61203c6469763e203c6469763e2072657475726e20657073696c6f6e20657073696c6f6e203c2f6469763e206265746120616c7068612072657475726e2067616d6d6120657073696c6f6e2066756e6374696f6e2064656c746120657073696c6f6e2064656c7461203c6469763e2067616d6d61203c2f6469763e206265746120626574612072657475726e203c6469763e203c6469763e2064656c746120636c6173733d2278222067616d6d612062657461203c6469763e2064656c74612072657475726e20636c6173733d22782220657073696c6f6e2064656c7461206265746120616c7068612066756e6374696f6e2064656c7461203c6469763e2072657475726e2067616d6d6120657073696c6f6e203c6469763e20626574612072657475726e203c6469763e2072657475726e2067616d6d61203c2f6469763e20657073696c6f6e2066756e6374696f6e20657073696c6f6e20636c6173733d227822203c6469763e203c2f6469763e20657073696c6f6e203c2f6469763e2072657475726e203c2f6469763e20616c706861203c2f6469763e2067616d6d612064656c746120616c70686120636c6173733d2278222072657475726e2066756e6374696f6e203c2f6469763e2066756e6374696f6e2064656c746120616c70686120636c6173733d2278222066756e6374696f6e20657073696c6f6e2066756e6374696f6e203c6469763e2064656c746120626574612072657475726e20657073696c6f6e20626574612064656c746120616c70686120616c7068612066756e6374696f6e2064656c7461203c2f6469763e2072657475726e20616c70686120616c70686120636c6173733d22782220626574612067616d6d612066756e6374696f6e20657073696c6f6e2064656c746120616c7068612066756e6374696f6e2066756e6374696f6e203c2f6469763e20616c7068612072657475726e2062657461203c6469763e2067616d6d6120657073696c6f6e2066756e6374696f6e20636c6173733d22782220616c706861203c6469763e2064656c74612064656c746120626574612066756e6374696f6e20626574612067616d6d612064656c746120657073696c6f6e2067616d6d6120616c70686120636c6173733d2278222072657475726e203c2f6469763e20616c70686120657073696c6f6e2064656c746120657073696c6f6e2072657475726e2066756e6374696f6e2066756e6374696f6e203c2f6469763e20616c70686120636c6173733d227822203c6469763e20616c70686120616c7068612067616d6d6120616c706861206265746120616c706861206265746120636c6173733d22782220616c70686120626574612066756e6374696f6e2066756e6374696f6e20636c6173733d227822203c6469763e2067616d6d61203c6469763e2062657461203c6469763e203c2f6469763e203c2f6469763e2072657475726e20657073696c6f6e203c6469763e20657073696c6f6e2064656c7461203c6469763e203c2f6469763e20626574612067616d6d612066756e6374696f6e20616c706861203c2f6469763e20626574612072657475726e2067616d6d6120616c706861203c6469763e20636c6173733d2278222072657475726e2066756e6374696f6e203c2f6469763e20616c7068612072657475726e203c2f6469763e20616c706861203c6469763e20636c6173733d227822203c6469763e203c2f6469763e203c2f6469763e20636c6173733d22782220616c7068612064656c74612064656c74612066756e6374696f6e20657073696c6f6e2072657475726e2062657461203c2f6469763e2064656c7461203c2f6469763e2067616d6d6120616c706861203c6469763e203c6469763e2066756e6374696f6e20657073696c6f6e206265746120636c6173733d22782220626574612066756e6374696f6e203c2f6469763e2062657461203c6469763e2072657475726e2066756e6374696f6e20626574612072657475726e20616c70686120636c6173733d2278222067616d6d612064656c7461203c2f6469763e20616c7068612066756e6374696f6e20626574612072657475726e2062657461203c2f6469763e2067616d6d6120616c706861203c6469763e206265746120616c706861206265746120636c6173733d22782220657073696c6f6e";
+
+static std::string from_hex(const char *hex) {
+  std::string out;
+  for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) out.push_back(char(std::stoi(std::string(hex + i, 2), nullptr, 16)));
+  return out;
+}
+
 int main() {
   CHECK(parse_url("https://example.com/a/../b?x=1#f")->href() == "https://example.com/b?x=1#f");
   CHECK(parse_url("http://example.com:80/")->href() == "http://example.com/");
@@ -2281,6 +2302,53 @@ int main() {
     CHECK(proxy.seen_host == "example.test");
   }
   {
+    // S102 through the real transport: the request offers gzip and deflate, a gzip reply is decoded, the
+    // Content-Encoding header is consumed, a damaged body fails by name, and a bomb stops at the limit.
+    const std::string dyn = from_hex(kVec_dyn_plain);
+    LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", from_hex(kVec_dynamic_gzip)}});
+    proxy.content_encoding = "gzip";
+    TunnelConfig config;
+    config.proxy.scheme = "socks5";
+    config.proxy.host = "127.0.0.1";
+    config.proxy.port = proxy.port;
+    config.user_agent = "PsychoVault-test";
+    Resource out = tunneled_fetch(*parse_url("http://encoded.test/page"), config, "GET", "", "", 5000, kMaxResourceBytes);
+    CHECK(out.ok && out.text == dyn);
+    CHECK(proxy.requests.size() == 1 && proxy.requests[0].find("Accept-Encoding: gzip, deflate") != std::string::npos);
+  }
+  {
+    std::string damaged = from_hex(kVec_dynamic_gzip);
+    damaged[damaged.size() / 2] ^= 0x10;
+    LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", damaged}});
+    proxy.content_encoding = "gzip";
+    TunnelConfig config;
+    config.proxy.scheme = "socks5";
+    config.proxy.host = "127.0.0.1";
+    config.proxy.port = proxy.port;
+    Resource out = tunneled_fetch(*parse_url("http://encoded.test/page"), config, "GET", "", "", 5000, kMaxResourceBytes);
+    CHECK(!out.ok && out.error.find("could not decode") != std::string::npos);
+  }
+  {
+    LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", from_hex(kVec_bomb)}});
+    proxy.content_encoding = "gzip";
+    TunnelConfig config;
+    config.proxy.scheme = "socks5";
+    config.proxy.host = "127.0.0.1";
+    config.proxy.port = proxy.port;
+    Resource out = tunneled_fetch(*parse_url("http://encoded.test/page"), config, "GET", "", "", 5000, 100000);
+    CHECK(!out.ok && out.error.find("larger than I will hold") != std::string::npos);
+  }
+  {
+    LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", "whatever"}});
+    proxy.content_encoding = "br";
+    TunnelConfig config;
+    config.proxy.scheme = "socks5";
+    config.proxy.host = "127.0.0.1";
+    config.proxy.port = proxy.port;
+    Resource out = tunneled_fetch(*parse_url("http://encoded.test/page"), config, "GET", "", "", 5000, kMaxResourceBytes);
+    CHECK(!out.ok && out.error.find("cannot undo: br") != std::string::npos);
+  }
+  {
     // A redirect to another host must not carry the first host's cookies, and my
     // Referer has to name the page that sent me rather than the page I am fetching.
     LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{
@@ -2916,6 +2984,66 @@ int main() {
     local_scheme.host = "";
     local_scheme.path = "/etc/passwd";
     CHECK(policy_blocks(policy, local_scheme, reason));
+  }
+  // ---- P4/S102: content decoding. Vectors were produced by Python's zlib; the decoders are my own.
+  {
+    std::string out, err;
+    const std::string dyn = from_hex(kVec_dyn_plain);
+    CHECK(dyn.size() == 2778);
+    CHECK(gzip_decode(from_hex(kVec_hello_fixed_gzip), 1 << 20, out, err) && out == "hello hello hello");
+    CHECK(zlib_decode(from_hex(kVec_stored_zlib), 1 << 20, out, err) && out == "stored block data");
+    CHECK(gzip_decode(from_hex(kVec_dynamic_gzip), 1 << 20, out, err) && out == dyn);
+    CHECK(zlib_decode(from_hex(kVec_dynamic_zlib), 1 << 20, out, err) && out == dyn);
+    size_t used = 0;
+    const std::string raw = from_hex(kVec_dynamic_raw);
+    CHECK(inflate_raw(reinterpret_cast<const uint8_t *>(raw.data()), raw.size(), 1 << 20, out = "", used, err) && out == dyn && used == raw.size());
+    CHECK(gzip_decode(from_hex(kVec_two_members), 1 << 20, out, err) && out == "first second");
+    CHECK(gzip_decode(from_hex(kVec_empty_gzip), 1 << 20, out, err) && out.empty());
+    // Checksums are the guard against damage: flipping one body byte must be refused, with the reason named.
+    std::string damaged = from_hex(kVec_dynamic_gzip);
+    damaged[damaged.size() / 2] ^= 0x10;
+    CHECK(!gzip_decode(damaged, 1 << 20, out, err) && !err.empty());
+    std::string wrong_crc = from_hex(kVec_dynamic_gzip);
+    wrong_crc[wrong_crc.size() - 8] ^= 1;
+    CHECK(!gzip_decode(wrong_crc, 1 << 20, out, err) && err.find("checksum") != std::string::npos);
+    std::string wrong_adler = from_hex(kVec_dynamic_zlib);
+    wrong_adler.back() ^= 1;
+    CHECK(!zlib_decode(wrong_adler, 1 << 20, out, err) && err.find("checksum") != std::string::npos);
+    // Truncation anywhere is an error, never a partial success.
+    const std::string whole = from_hex(kVec_dynamic_gzip);
+    for (size_t cut : {size_t(0), size_t(5), size_t(12), whole.size() / 2, whole.size() - 9, whole.size() - 1})
+      CHECK(!gzip_decode(whole.substr(0, cut), 1 << 20, out, err));
+    CHECK(!gzip_decode("not gzip at all, just text", 1 << 20, out, err) && err.find("gzip") != std::string::npos);
+    // A 200 KB bomb in 229 bytes: the output limit stops it.
+    CHECK(gzip_decode(from_hex(kVec_bomb), 1 << 20, out, err) && out.size() == 200000);
+    CHECK(!gzip_decode(from_hex(kVec_bomb), 100000, out, err) && err.find("larger than I will hold") != std::string::npos);
+    // The Content-Encoding header: lists undo last-applied-first, identity passes, unknown refuses.
+    CHECK(decode_content_encoding("gzip", from_hex(kVec_dynamic_gzip), 1 << 20, out, err) && out == dyn);
+    CHECK(decode_content_encoding("GZip", from_hex(kVec_dynamic_gzip), 1 << 20, out, err) && out == dyn);
+    CHECK(decode_content_encoding("x-gzip", from_hex(kVec_dynamic_gzip), 1 << 20, out, err) && out == dyn);
+    CHECK(decode_content_encoding("deflate", from_hex(kVec_dynamic_zlib), 1 << 20, out, err) && out == dyn);
+    CHECK(decode_content_encoding("deflate", from_hex(kVec_dynamic_raw), 1 << 20, out, err) && out == dyn);  // raw, as some servers send
+    CHECK(decode_content_encoding("identity", "plain", 1 << 20, out, err) && out == "plain");
+    CHECK(decode_content_encoding("", "plain", 1 << 20, out, err) && out == "plain");
+    CHECK(!decode_content_encoding("br", "x", 1 << 20, out, err) && err.find("br") != std::string::npos);
+    // deflate then gzip on top: the server applied deflate first, so gzip comes off first.
+    std::string twice;
+    {
+      std::string layered_err;
+      // gzip of the zlib bytes, built with the vectors: "stored block data" zlib, gzip-wrapped by hand.
+      const std::string inner = from_hex(kVec_stored_zlib);
+      std::string member = from_hex("1f8b08000000000000ff");
+      member.push_back(char(0x01));
+      member.push_back(char(inner.size() & 255)); member.push_back(char(inner.size() >> 8));
+      member.push_back(char(~inner.size() & 255)); member.push_back(char((~inner.size() >> 8) & 255));
+      member += inner;
+      const uint32_t crc = crc32_of(reinterpret_cast<const uint8_t *>(inner.data()), inner.size());
+      for (int i = 0; i < 4; ++i) member.push_back(char((crc >> (8 * i)) & 255));
+      for (int i = 0; i < 4; ++i) member.push_back(char((inner.size() >> (8 * i)) & 255));
+      CHECK(decode_content_encoding("deflate, gzip", member, 1 << 20, twice, layered_err) && twice == "stored block data");
+    }
+    CHECK(crc32_of(reinterpret_cast<const uint8_t *>("123456789"), 9) == 0xCBF43926u);
+    CHECK(adler32_of(reinterpret_cast<const uint8_t *>("Wikipedia"), 9) == 0x11E60398u);
   }
   // ---- S088: the vault service creates, unlocks, locks, auto-locks and keeps entries; a list never carries
   // a password; a wrong passphrase reveals nothing; the file it writes opens again.
