@@ -152,11 +152,11 @@ FetchResult HttpClient::fetch(const FetchRequest &request) {
     return result;
   }
   const PoolKey key{request.scheme, request.host, request.port};
-  const uint64_t deadline = now_() + uint64_t(std::max(1, request.timeout_ms));
+  const uint64_t deadline = now_() + uint64_t((std::max)(1, request.timeout_ms));
   for (int attempt = 0; attempt < 2; ++attempt) {
     bool reused = false;
     std::string error;
-    const int remaining = int(std::max<int64_t>(1, int64_t(deadline) - int64_t(now_())));
+    const int remaining = int((std::max<int64_t>)(1, int64_t(deadline) - int64_t(now_())));
     std::unique_ptr<Stream> stream = pool_.acquire(key, remaining, reused, error);
     if (!stream) {
       result.error = error.empty() ? "I could not connect to " + request.host : error;

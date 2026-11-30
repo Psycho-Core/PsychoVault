@@ -1,4 +1,7 @@
 // PsychoVault original source. See Psycho_dns.hpp.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "Psycho_dns.hpp"
 #include <algorithm>
 #include <cctype>
@@ -220,7 +223,7 @@ void DnsResolver::order(std::vector<IpAddress> &addresses) const {
   addresses.clear();
   if (policy_.preference == AddressPreference::Any) {
     // Alternate the families so one dead family costs a single attempt.
-    for (size_t i = 0; i < std::max(first.size(), second.size()); ++i) {
+    for (size_t i = 0; i < (std::max)(first.size(), second.size()); ++i) {
       if (i < first.size()) addresses.push_back(first[i]);
       if (i < second.size()) addresses.push_back(second[i]);
     }
