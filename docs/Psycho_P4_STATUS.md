@@ -35,3 +35,13 @@ in the tunnel path. Everything the direct path fetches asked for `Accept-Encodin
 Neither can be written from memory, and the only sources in reach are a package (`pip install brotli`, which
 was refused by this session's permission check) or the RFC text. I did not try another way around that.
 Until it is decided, the transport does not offer `br`, so no server will send it.
+
+## Open: an intermittent crash at exit in the Windows settings smoke
+
+Run 46427776240 (commit `e11ff87`) failed once in "Press a real settings switch and check the saved profile":
+the smoke wrote `"result":"passed"` and then the process exited with `0xC0000005` (access violation). The same
+job passed on re-run (attempt 2) and on the three runs before it. The commit changed no code the shell runs,
+so I cannot tie the crash to it, but I have **not found the cause**. Earlier in P3 a different step failed once
+with `0xC0000142` and also passed on re-run. Two unexplained exit-time failures are a pattern worth a look:
+the teardown order of the browser, its sessions, the settings hub and the renderer farm is the first place to
+read. If it recurs, the next step is to capture a crash dump in CI rather than re-run.
