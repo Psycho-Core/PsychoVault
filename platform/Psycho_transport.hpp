@@ -56,7 +56,10 @@ public:
     }
     return *this;
   }
-  bool connect_to(const std::string &host, int port, int timeout_ms, std::string &error);
+  // `role` names what is being dialled in an error ("my proxy" for a tunnel, "that server" for a site). A host
+  // that is already a numeric address is dialled as it is, without any lookup.
+  bool connect_to(const std::string &host, int port, int timeout_ms, std::string &error,
+                  const char *role = "my proxy");
   bool write_all(const uint8_t *data, size_t size, std::string &error);
   // I return false with an empty error only at a clean end of stream.
   bool read_some(uint8_t *out, size_t capacity, size_t &got, std::string &error);
@@ -133,6 +136,8 @@ struct HttpRequest {
   std::vector<std::pair<std::string, std::string>> headers;
   std::string body;
   size_t max_bytes = kMaxResourceBytes;
+  // Leave the connection open for the next request (HTTP/1.1 keep-alive). Off sends "Connection: close".
+  bool keep_alive = false;
 };
 
 struct HttpResponse {
@@ -142,6 +147,10 @@ struct HttpResponse {
   std::string body;
   Bytes bytes;
   bool chunked = false;
+  // True only when the connection can safely carry another request: HTTP/1.1, no "Connection: close", the
+  // body ended exactly where its framing said it would, and nothing extra arrived behind it.
+  bool reusable = false;
+  int minor_version = 1;
 };
 
 // One HTTP/1.1 exchange over whatever stream I am given: status line, headers,

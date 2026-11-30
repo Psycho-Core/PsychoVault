@@ -118,7 +118,7 @@ void Socket::close() {
   }
 }
 
-bool Socket::connect_to(const std::string &host, int port, int timeout_ms, std::string &error) {
+bool Socket::connect_to(const std::string &host, int port, int timeout_ms, std::string &error, const char *role) {
 #ifdef _WIN32
   if (!ensure_winsock()) {
     error = "WinSock would not start";
@@ -135,7 +135,7 @@ bool Socket::connect_to(const std::string &host, int port, int timeout_ms, std::
   addrinfo *list = nullptr;
   auto service = std::to_string(port);
   if (getaddrinfo(host.c_str(), service.c_str(), &hints, &list) != 0 || !list) {
-    error = "I could not look up my proxy " + host;
+    error = std::string("I could not look up ") + role + " " + host;
     return false;
   }
   intptr_t fd = -1;
@@ -163,7 +163,7 @@ bool Socket::connect_to(const std::string &host, int port, int timeout_ms, std::
   }
   freeaddrinfo(list);
   if (fd < 0) {
-    error = "I could not reach my proxy at " + host + ":" + service + " (error " +
+    error = std::string("I could not reach ") + role + " at " + host + ":" + service + " (error " +
             std::to_string(last_socket_error()) + ")";
     return false;
   }
@@ -435,6 +435,7 @@ bool parse_head(const std::string &head, HttpResponse &response, size_t &consume
     line.pop_back();
   if (line.rfind("HTTP/", 0) != 0)
     return false;
+  response.minor_version = line.rfind("HTTP/1.0", 0) == 0 ? 0 : 1;
   auto first = line.find(' ');
   if (first == std::string::npos)
     return false;
@@ -469,7 +470,7 @@ bool http_exchange(Stream &stream, const HttpRequest &request, HttpResponse &res
     head += entry.first + ": " + entry.second + "\r\n";
   if (!request.body.empty())
     head += "Content-Length: " + std::to_string(request.body.size()) + "\r\n";
-  head += "Connection: close\r\n\r\n";
+  head += request.keep_alive ? "\r\n" : "Connection: close\r\n\r\n";
   if (!stream.write_all(reinterpret_cast<const uint8_t *>(head.data()), head.size(), error))
     return false;
   if (!request.body.empty() &&
@@ -479,7 +480,9 @@ bool http_exchange(Stream &stream, const HttpRequest &request, HttpResponse &res
 
   std::string buffer;
   size_t consumed = 0;
-  while (buffer.find("\r\n\r\n") == std::string::npos) {
+  // Interim answers (100 Continue, 103 Early Hints, ...) come before the real one and are not it.
+  for (;;) {
+   while (buffer.find("\r\n\r\n") == std::string::npos) {
     if (buffer.size() > 65536) {
       error = "the response head from that server was larger than I will read";
       return false;
@@ -498,22 +501,35 @@ bool http_exchange(Stream &stream, const HttpRequest &request, HttpResponse &res
       return false;
     }
     buffer.append(reinterpret_cast<const char *>(chunk), got);
-  }
-  if (!parse_head(buffer, response, consumed)) {
+   }
+   response = HttpResponse{};
+   if (!parse_head(buffer, response, consumed)) {
     error = "that server did not send an HTTP response I could read";
     return false;
+   }
+   if (response.status >= 100 && response.status < 200 && response.status != 101) {
+    buffer.erase(0, consumed);
+    continue;
+   }
+   break;
   }
   std::string rest = buffer.substr(consumed);
-  auto finish = [&]() {
+  const bool server_closes = lower(header_value(response, "Connection")).find("close") != std::string::npos ||
+                             (response.minor_version == 0 &&
+                              lower(header_value(response, "Connection")).find("keep-alive") == std::string::npos);
+  // `framed` says the body had a length or chunks, and `extra` how many bytes arrived behind it.
+  auto finish = [&](bool framed = false, size_t extra = 0) {
     response.body = rest;
     response.bytes.assign(rest.begin(), rest.end());
+    response.reusable = request.keep_alive && framed && extra == 0 && !server_closes && response.status != 101;
     return true;
   };
   if (request.method == "HEAD" || response.status == 204 || response.status == 304)
-    return finish();
+    return finish(true, rest.size());
   if (response.chunked) {
     std::string body;
     size_t at = 0;
+    size_t chunk_extra = 0;
     auto need = [&](size_t more) -> bool {
       while (rest.size() < at + more) {
         uint8_t chunk[8192];
@@ -563,8 +579,25 @@ bool http_exchange(Stream &stream, const HttpRequest &request, HttpResponse &res
         size = size * 16 + size_t(digit);
       }
       at = line_end + 2;
-      if (size == 0)
+      if (size == 0) {
+        // Trailer fields (rare) and the final blank line belong to this response, so they are read now.
+        for (;;) {
+          auto trailer_end = rest.find("\r\n", at);
+          while (trailer_end == std::string::npos) {
+            if (!need(1)) return false;
+            if (rest.size() > request.max_bytes * 2 + 65536) {
+              error = "that chunked response had a trailer larger than I will hold";
+              return false;
+            }
+            trailer_end = rest.find("\r\n", at);
+          }
+          const bool blank = trailer_end == at;
+          at = trailer_end + 2;
+          if (blank) break;
+        }
+        chunk_extra = rest.size() - at;
         break;
+      }
       if (!need(size + 2))
         return false;
       if (body.size() + size > request.max_bytes) {
@@ -580,6 +613,7 @@ bool http_exchange(Stream &stream, const HttpRequest &request, HttpResponse &res
     }
     response.body = std::move(body);
     response.bytes.assign(response.body.begin(), response.body.end());
+    response.reusable = request.keep_alive && chunk_extra == 0 && !server_closes;
     return true;
   }
   std::string length_text;
@@ -606,6 +640,7 @@ bool http_exchange(Stream &stream, const HttpRequest &request, HttpResponse &res
       error = "that response was larger than I will hold in memory";
       return false;
     }
+    bool over_length = false;
     while (rest.size() < want) {
       uint8_t chunk[8192];
       size_t got = 0;
@@ -621,11 +656,13 @@ bool http_exchange(Stream &stream, const HttpRequest &request, HttpResponse &res
       rest.append(reinterpret_cast<const char *>(chunk), got);
       if (rest.size() > want + 65536) {
         rest.resize(want);
+        over_length = true;
         break;
       }
     }
+    const size_t length_extra = over_length ? 1 : rest.size() > want ? rest.size() - want : 0;
     rest.resize(std::min(rest.size(), want));
-    return finish();
+    return finish(true, length_extra);
   }
   // No length and no chunks, so the body ends when the connection does.
   while (true) {
