@@ -3264,8 +3264,8 @@ int main() {
     DnsPolicy prefer6; prefer6.preference = AddressPreference::PreferIPv6;
     resolver.set_policy(prefer6);
     CHECK(resolver.resolve("dual.test", out, failure) && out.size() == 4 && out[0].v6 && out[1].v6 && !out[2].v6 && !out[3].v6);
-    DnsPolicy small; small.max_entries = 2;
-    resolver.set_policy(small);
+    DnsPolicy capped; capped.max_entries = 2;
+    resolver.set_policy(capped);
     resolver.resolve("dual.test", out, failure); resolver.resolve("v4.test", out, failure); resolver.resolve("gone2.test", out, failure);
     CHECK(resolver.cached() <= 2);
   }
