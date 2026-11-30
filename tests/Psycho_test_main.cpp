@@ -12,6 +12,7 @@
 #include "../platform/Psycho_dns.hpp"
 #include "../platform/Psycho_http_client.hpp"
 #include "../platform/Psycho_redirect.hpp"
+#include "../platform/Psycho_net_errors.hpp"
 #include <deque>
 #include "../platform/Psycho_vault.hpp"
 #include "../platform/Psycho_spell.hpp"
@@ -3188,6 +3189,40 @@ int main() {
       auto none = client.fetch(get);
       CHECK(!none.ok && none.error_code == "net.connect");
     }
+  }
+  // ---- P4/S111: every network failure code reads as a stage, a title and a plain sentence.
+  {
+    const char *codes[] = {"net.offline", "dns.invalid-name", "dns.not-found", "dns.no-address", "dns.timeout", "dns.refused", "dns.remote",
+                           "net.connect", "net.timeout", "net.cancelled", "net.protocol", "net.decode", "net.too-large", "net.invalid-request",
+                           "net.too-many-redirects", "net.redirect-loop", "net.redirect-scheme", "net.auth-insecure", "net.auth-unsupported",
+                           "net.blocked", "tls.cert-name", "tls.cert-expired", "tls.cert-untrusted", "tls.version", "tls.handshake",
+                           "proxy.connect", "proxy.auth", "proxy.failclosed"};
+    for (const char *code : codes) {
+      const NetErrorInfo info = describe_net_error(code, "", "example.test");
+      CHECK(info.code == code && info.stage != NetStage::Unknown && !info.title.empty() &&
+            info.detail.find("Stage: " + info.stage_name) != std::string::npos && info.detail.find("%h") == std::string::npos);
+      // The host appears in the copy for every code but the ones that have no site to name.
+      CHECK(info.detail.find("example.test") != std::string::npos || std::string(code) == "net.cancelled");
+    }
+    CHECK(!describe_net_error("net.cancelled", "", "x").show_page && describe_net_error("dns.not-found", "", "x").show_page);
+    CHECK(describe_net_error("dns.timeout", "", "x").retryable && !describe_net_error("tls.cert-name", "", "x").retryable &&
+          !describe_net_error("net.redirect-loop", "", "x").retryable);
+    CHECK(describe_net_error("dns.not-found", "", "").detail.find("that site") != std::string::npos);
+    const NetErrorInfo unknown = describe_net_error("something.new", "", "example.test");
+    CHECK(unknown.stage == NetStage::Unknown && unknown.title == "Something went wrong" && unknown.code == "something.new");
+    CHECK(describe_net_error("", "", "example.test").code == "net.unknown");
+    // The older free-text errors land on the same codes.
+    CHECK(classify_message("fail-closed: I have no transport for a ftp proxy") == "proxy.failclosed");
+    CHECK(classify_message("I could not look up my proxy 10.0.0.1") == "proxy.connect");
+    CHECK(classify_message("I could not look up example.test") == "dns.not-found");
+    CHECK(classify_message("I could not reach that server at example.test:443 (error 111)") == "net.connect");
+    CHECK(classify_message("the request took longer than its time limit") == "net.timeout");
+    CHECK(classify_message("I could not decode that response (gzip): the gzip checksum does not match") == "net.decode");
+    CHECK(classify_message("that response was larger than I will hold in memory") == "net.too-large");
+    CHECK(classify_message("that page redirected more times than I will follow") == "net.too-many-redirects");
+    CHECK(classify_message("that server did not send an HTTP response I could read") == "net.protocol");
+    CHECK(classify_message("the server answered 500").empty() && classify_message("").empty());
+    CHECK(describe_net_error("", "I could not look up example.test", "example.test").code == "dns.not-found");
   }
   // ---- P4/S103: redirects and authentication, with scripted servers and a fake credential prompt.
   {
