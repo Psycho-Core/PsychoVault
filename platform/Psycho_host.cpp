@@ -159,6 +159,13 @@ void Host::click(double x, double y) {
   settle();
 }
 
+void Host::context_menu(double x, double y) {
+  if (!loaded_)
+    return;
+  page_->context_menu(x, y);
+  settle();
+}
+
 void Host::key(const std::string &key, const std::string &text) {
   if (!loaded_)
     return;
@@ -182,6 +189,12 @@ std::string Host::edit_clipboard(bool cut) {
 void Host::paste_text(const std::string &text) {
   if (!loaded_ || text.size() > 65536) return;
   page_->paste_text(text);
+  settle();
+}
+
+void Host::app_message(const Json &message) {
+  if (!loaded_) return;
+  page_->app_message(message);
   settle();
 }
 

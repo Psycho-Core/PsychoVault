@@ -102,6 +102,48 @@ Schemas Schemas::stock() {
   s.add("tab:error", fields({{"contents", T::Number, true}, {"code", T::String, true},
                              {"message", T::String, true}, {"url", T::String, true}}));
   s.add("tab:activate", fields({{"id", T::Number, true}}));
+  // Browser-chrome actions. Only the chrome page's facade exposes these (see AppHost), and the
+  // shell refuses them from any other source.
+  s.add("tab:close", fields({{"id", T::Number, true}}));
+  // The browser frame's tab menu and rail: pin or mute one tab, say whether a menu is open over the
+  // page (so the shell routes pointer input to the frame), and toggle the ad blocker.
+  s.add("tab:pin", fields({{"id", T::Number, true}}));
+  s.add("tab:mute", fields({{"id", T::Number, true}}));
+  // Dragging a tab in the strip: put tab `id` at position `index` (the model keeps pinned tabs in front).
+  s.add("tab:move", fields({{"id", T::Number, true}, {"index", T::Number, true}}));
+  s.add("ui:overlay", fields({{"open", T::Bool, true}}));
+  s.add("rail:adblock", fields({}));
+  // The frame's side panel: which one is open ("" closes it) and the actions its rows and footer offer.
+  s.add("ui:panel", fields({{"kind", T::String, true}}));
+  s.add("bookmarks:add", fields({}));
+  s.add("bookmarks:remove", fields({{"url", T::String, true}}));
+  s.add("history:clear", fields({}));
+  // The find bar: step to the next (+1) or previous (-1) match, or close it. Typing stays with the shell.
+  s.add("find:step", fields({{"delta", T::Number, true}}));
+  s.add("find:close", fields({}));
+  // The command palette: run the row that was pressed, or close it. Typing and arrows stay with the shell.
+  s.add("palette:run", fields({{"id", T::String, true}}));
+  s.add("palette:close", fields({}));
+  s.add("downloads:cancel", fields({{"id", T::Number, true}}));
+  s.add("downloads:remove", fields({{"id", T::Number, true}}));
+  s.add("downloads:clear", fields({}));
+  // The frame's extensions, performance and workspaces panels. Sleeping a tab frees its renderer now; a
+  // workspace is opened, created (the shell names it) or closed by its position.
+  s.add("perf:sleep", fields({{"id", T::Number, true}}));
+  s.add("ws:open", fields({{"index", T::Number, true}}));
+  s.add("ws:new", fields({}));
+  s.add("ws:close", fields({{"index", T::Number, true}}));
+  // The frame page answers the dialog it is showing: which one, which button, and the text of a prompt.
+  s.add("ui:dialog", fields({{"id", T::Number, true}, {"button", T::Number, true}, {"value", T::String, false}}));
+  s.add("nav:back", fields({}));
+  s.add("nav:forward", fields({}));
+  s.add("nav:reload", fields({}));
+  s.add("nav:home", fields({}));
+  s.add("win:minimize", fields({}));
+  // A private window is a second copy of the browser started with --private (its own session, nothing saved).
+  s.add("win:private", fields({}));
+  s.add("win:maximize", fields({}));
+  s.add("win:close", fields({}));
   s.add("win:focus", fields({{"id", T::Number, true}}));
   s.add("lifecycle:ping", fields({}));
   s.add("lifecycle:pong", fields({{"uptime_ms", T::Number, true}}));
@@ -134,6 +176,8 @@ Schemas Schemas::stock() {
                                   {"prefersContrast", T::String, false},
                                   {"forcedColors", T::String, false},
                                   {"key", T::String, false}, {"text", T::String, false},
+                                  {"caret", T::Number, false}, // compositionupdate's cursor offset
+                                  {"state", T::Object, false}, // appmessage: broker state for a chrome page
                                   {"cookie_state", T::Array, false},
                                   {"storage_state", T::Object, false},
                                   {"images", T::Array, false},
@@ -194,8 +238,49 @@ Schemas Schemas::stock() {
   s.add("internal:list", fields({}));
   s.add("internal:fetch", fields({{"url", T::String, true}}));
   s.add("settings:get", fields({{"key", T::String, true}}));
-  s.add("settings:set", fields({{"key", T::String, true}, {"value", T::Number, true}}));
+  // The value travels as JSON text so one method carries a boolean, a number or a string; the
+  // settings service decodes and validates it against the key's catalog row.
+  s.add("settings:set", fields({{"key", T::String, true}, {"value", T::String, true}}));
+  s.add("settings:list", fields({}));
   s.add("vault:status", fields({}));
+  // The password vault, reachable only from the settings page. A list carries no password; reveal and copy
+  // answer one entry at a time.
+  s.add("vault:create", fields({{"passphrase", T::String, true}}));
+  s.add("vault:unlock", fields({{"passphrase", T::String, true}}));
+  s.add("vault:lock", fields({}));
+  s.add("vault:list", fields({}));
+  s.add("vault:add", fields({{"site", T::String, true}, {"user", T::String, false}, {"pass", T::String, true},
+                             {"note", T::String, false}}));
+  s.add("vault:remove", fields({{"site", T::String, true}}));
+  s.add("vault:reveal", fields({{"site", T::String, true}}));
+  s.add("vault:copy", fields({{"site", T::String, true}}));
+  s.add("vault:generate", fields({}));
+  // Backup, restore and CSV import choose their file in a window dialog, so they only queue; the outcome
+  // is read back as the notice in vault:status. Changing the master password answers directly.
+  s.add("vault:backup", fields({{"password", T::String, true}}));
+  s.add("vault:restore", fields({{"password", T::String, true}}));
+  s.add("vault:import", fields({}));
+  s.add("vault:rekey", fields({{"current", T::String, true}, {"next", T::String, true}}));
+  // The settings page's data table, diagnostics, error log, restart and update check.
+  s.add("data:usage", fields({}));
+  s.add("data:clear", fields({{"what", T::String, true}}));
+  s.add("diagnostics:report", fields({}));
+  s.add("diagnostics:copy", fields({}));
+  s.add("app:openlog", fields({}));
+  s.add("app:relaunch", fields({}));
+  s.add("updates:check", fields({}));
+  s.add("updates:status", fields({}));
+  // The new-tab page reads the speed-dial tiles; the settings page asks for a folder picker.
+  s.add("ui:tiles", fields({}));
+  // The settings page's extension list and proxy facts. Installing and removing go through the window, which
+  // owns the extension host.
+  s.add("extensions:list", fields({}));
+  s.add("extensions:toggle", fields({{"id", T::String, true}, {"enabled", T::Bool, true}}));
+  s.add("extensions:remove", fields({{"id", T::String, true}}));
+  s.add("extensions:addfolder", fields({}));
+  s.add("extensions:restore", fields({}));
+  s.add("proxy:status", fields({}));
+  s.add("downloads:pickdir", fields({}));
   s.add("spell:status", fields({}));
   return s;
 }

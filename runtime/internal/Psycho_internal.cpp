@@ -36,6 +36,7 @@ InternalRegistry InternalRegistry::stock() {
     registry.add({name, "diagnostics", summary, false});
   };
   shell("newtab", "the page every new tab opens into");
+  shell("chrome", "the browser frame: tab strip, toolbar and sidebar rail");
   shell("settings", "every category of my settings UI");
   shell("history", "my browsing history manager");
   shell("downloads", "my downloads manager");
@@ -216,6 +217,14 @@ bool admit_browser_url(const std::string &raw, const InternalRegistry &registry,
     return true;
   }
   return admit_http_url(raw, canon, error);
+}
+
+std::string plain_internal_page(const InternalRegistry &registry, const std::string &raw) {
+  InternalUrl url;
+  Error error;
+  if (!registry.parse(raw, url, error) || !url.path.empty()) return "";
+  if (url.canon != "psychovault://" + url.page) return "";
+  return url.page;
 }
 
 } // namespace pv::rt

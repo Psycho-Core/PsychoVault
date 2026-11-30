@@ -555,7 +555,7 @@ int specificity(std::string_view selector) {
 }
 static std::string ua_css() {
   return R"CSS(
-html{margin:0;padding:0}body{margin:8px;padding:0;font-family:Segoe UI,Arial,sans-serif;font-size:16px;line-height:1.45;color:#111;background:#fff}head,style,script,meta,link,title{display:none}p{margin:1em 0}h1{font-size:2em;font-weight:bold;margin:.67em 0}h2{font-size:1.5em;font-weight:bold;margin:.83em 0}h3{font-size:1.17em;font-weight:bold;margin:1em 0}h4{font-weight:bold;margin:1.33em 0}h5{font-size:.83em;font-weight:bold;margin:1.67em 0}h6{font-size:.67em;font-weight:bold;margin:2.33em 0}a{color:#06c;text-decoration:underline}strong,b{font-weight:bold}em,i{font-style:italic}small{font-size:.83em}code,pre,kbd,samp{font-family:Consolas,monospace}pre{white-space:pre;margin:1em 0}ul,ol{margin:1em 0;padding-left:40px}li{display:list-item}blockquote{margin:1em 40px}hr{border-top:1px solid #888;margin:.5em 0}img,canvas,video,audio{display:inline-block}input,button,select,textarea{display:inline-block;font-size:14px;padding:4px 8px;border:1px solid #777;background:#fff;color:#111}button{text-align:center}table{display:block;border-collapse:collapse}tr{display:block}td,th{display:inline-block;padding:2px}th{font-weight:bold}
+html{margin:0;padding:0}body{margin:8px;padding:0;font-family:Segoe UI,Arial,sans-serif;font-size:16px;line-height:1.45;color:#111;background:#fff}head,style,script,meta,link,title,[hidden]{display:none}p{margin:1em 0}h1{font-size:2em;font-weight:bold;margin:.67em 0}h2{font-size:1.5em;font-weight:bold;margin:.83em 0}h3{font-size:1.17em;font-weight:bold;margin:1em 0}h4{font-weight:bold;margin:1.33em 0}h5{font-size:.83em;font-weight:bold;margin:1.67em 0}h6{font-size:.67em;font-weight:bold;margin:2.33em 0}a{color:#06c;text-decoration:underline}strong,b{font-weight:bold}em,i{font-style:italic}small{font-size:.83em}code,pre,kbd,samp{font-family:Consolas,monospace}pre{white-space:pre;margin:1em 0}ul,ol{margin:1em 0;padding-left:40px}li{display:list-item}blockquote{margin:1em 40px}hr{border-top:1px solid #888;margin:.5em 0}img,canvas,video,audio{display:inline-block}input,button,select,textarea{display:inline-block;font-size:14px;padding:4px 8px;border:1px solid #777;background:#fff;color:#111}button{text-align:center}table{display:block;border-collapse:collapse}tr{display:block}td,th{display:inline-block;padding:2px}th{font-weight:bold}
 )CSS";
 }
 static void expand_four(const std::string &value, double *out, double parent, double font,
@@ -1084,8 +1084,37 @@ static void apply(Style &s, const std::map<std::string, std::string> &d, double 
       }
     }
   }
-  if (auto v = get("overflow"))
-    s.overflow = lower(trim(*v));
+  {
+    // overflow takes one or two values (x then y), and overflow-x / overflow-y set
+    // one axis. The engine scrolls vertically, so the box's overflow is the y value;
+    // when only x is non-visible, y computes to auto (CSS Overflow 3), and a visible x
+    // beside a scrolling y computes to auto too. Both axes clip.
+    const std::string *shorthand = get("overflow");
+    const std::string *longhand_x = get("overflow-x");
+    const std::string *longhand_y = get("overflow-y");
+    if (shorthand || longhand_x || longhand_y) {
+      std::string overflow_x = "visible", overflow_y = "visible";
+      if (shorthand) {
+        std::vector<std::string> words;
+        std::string word;
+        for (char c : lower(trim(*shorthand))) {
+          if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!word.empty()) words.push_back(word);
+            word.clear();
+          } else word += c;
+        }
+        if (!word.empty()) words.push_back(word);
+        if (!words.empty()) {
+          overflow_x = words[0];
+          overflow_y = words.size() > 1 ? words[1] : words[0];
+        }
+      }
+      if (longhand_x) overflow_x = lower(trim(*longhand_x));
+      if (longhand_y) overflow_y = lower(trim(*longhand_y));
+      s.overflow = overflow_y != "visible" ? overflow_y
+                   : overflow_x != "visible" ? std::string("auto") : std::string("visible");
+    }
+  }
   if (auto v = get("scrollbar-gutter"))
     s.scrollbar_gutter = lower(trim(*v));
   if (auto v = get("overscroll-behavior"))
@@ -1208,6 +1237,10 @@ static void apply(Style &s, const std::map<std::string, std::string> &d, double 
     s.grid_columns = *v;
   if (auto v = get("grid-template-areas"))
     s.grid_template_areas = *v;
+  if (auto v = get("grid-auto-rows"))
+    s.grid_auto_rows = trim(*v);
+  if (auto v = get("grid-auto-columns"))
+    s.grid_auto_columns = trim(*v);
   if (auto v = get("grid-auto-flow"))
     s.grid_auto_flow = lower(*v);
   if (auto v = get("grid-column"))
@@ -1253,6 +1286,7 @@ static std::optional<std::string> initial_css_value(const std::string &property)
       {"justify-items", "stretch"}, {"justify-self", "auto"},
       {"grid-template-columns", "none"}, {"grid-template-rows", "none"},
       {"grid-template-areas", "none"}, {"grid-auto-flow", "row"},
+      {"grid-auto-rows", "auto"}, {"grid-auto-columns", "auto"},
       {"grid-column", "auto"}, {"grid-row", "auto"}, {"grid-area", "auto"},
       {"order", "0"}};
   if (property == "margin" || property.rfind("margin-", 0) == 0 ||
@@ -1333,6 +1367,8 @@ static void inherit_style_property(Style &to, const Style &from, const std::stri
   else if (property == "grid-template-rows") to.grid_rows = from.grid_rows;
   else if (property == "grid-template-areas") to.grid_template_areas = from.grid_template_areas;
   else if (property == "grid-auto-flow") to.grid_auto_flow = from.grid_auto_flow;
+  else if (property == "grid-auto-rows") to.grid_auto_rows = from.grid_auto_rows;
+  else if (property == "grid-auto-columns") to.grid_auto_columns = from.grid_auto_columns;
   else if (property == "grid-column") to.grid_column = from.grid_column;
   else if (property == "grid-row") to.grid_row = from.grid_row;
   else if (property == "grid-area") to.grid_area = from.grid_area;
@@ -1657,6 +1693,8 @@ std::vector<Style> compute_styles(const Document &doc, const std::vector<Stylesh
       style.grid_columns.clear();
       style.grid_rows.clear();
       style.grid_template_areas.clear();
+      style.grid_auto_rows.clear();
+      style.grid_auto_columns.clear();
       style.grid_column.clear();
       style.grid_row.clear();
       style.grid_area.clear();

@@ -1,0 +1,128 @@
+/* Browser chrome geometry, measured from docs/reference/legacy-ui/02-browser-chrome.png. */
+html,body{height:100%;overflow:hidden}
+body{position:relative;margin:0}
+button{border:0;background:transparent;color:inherit;font:inherit;padding:0;cursor:pointer}
+
+.rail{position:absolute;left:0;top:0;bottom:0;width:44px;border-right:1px solid var(--pv-border);background:var(--pv-bg)}
+.avatar{position:absolute;left:11px;top:17px;width:22px;height:22px;border-radius:11px;background:#5865f2}
+.avatar .ring{position:absolute;left:5px;top:6px;width:12px;height:10px;border-radius:5px;background:#fff}
+.services{position:absolute;left:0;top:45px;width:43px}
+.svc{position:relative;display:block;width:43px;height:36px}
+.svc .t{position:absolute;left:0;top:11px;width:43px;text-align:center;font-size:10px;line-height:14px;color:var(--pv-muted)}
+.svc i{display:block;position:absolute;left:10px;top:27px;width:5px;height:2px}
+.rule{position:absolute;left:11px;top:379px;width:22px;height:1px;background:#263449}
+.rail-icon{position:absolute;left:11px;width:22px;height:22px}
+#rail-shield{top:399px}
+.rail-icon svg{display:block;margin:2px auto 0}
+.rail-bottom{position:absolute;left:0;bottom:0;width:43px;height:200px}
+.rail-btn{position:absolute;left:5px;width:34px;height:34px;border-radius:9px}
+.rail-btn svg{display:block;margin:7px auto 0}
+.rail-btn.good{background:#0d2821}
+.rail-btn.bad{background:#2d1c24}
+#rail-adblock{top:0}
+#rail-vpn{top:38px}
+.rail-bottom .rail-icon{left:11px}
+#rail-settings{top:81px}
+#rail-help{top:157px}
+#rail-private{top:119px}
+
+.top{position:absolute;left:44px;right:0;top:0;height:84px}
+.strip{position:absolute;left:0;right:0;top:0;height:38px}
+.app-mark{position:absolute;left:10px;top:8px;width:20px;height:22px}
+.tabs{position:absolute;left:36px;top:4px;height:34px}
+.tab{position:absolute;top:0;width:122px;height:34px;border-radius:10px 10px 0 0;background:transparent;color:var(--pv-muted)}
+.tab.active{background:var(--pv-surface);border-top:2px solid var(--pv-accent);color:var(--pv-text)}
+.tab .fav{position:absolute;left:12px;top:6px;font-size:9px;line-height:20px;font-weight:700;color:var(--pv-accent)}
+.tab .title{position:absolute;left:32px;top:6px;width:70px;font-size:13px;line-height:20px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tab .x{position:absolute;right:8px;top:6px;width:16px;height:16px;font-size:14px;line-height:16px;color:var(--pv-muted);text-align:center}
+.plus{position:absolute;left:260px;top:8px;width:26px;height:26px;font-size:18px;line-height:24px;color:var(--pv-muted);text-align:center}
+.ws{position:absolute;left:196px;top:12px;height:20px}
+.chip{display:inline-block;height:20px;padding:0 6px 0 9px;border:1px solid var(--pv-accent);border-radius:10px;background:#0c2033;font-size:11px;line-height:18px;color:#cfe8f5}
+.chip .x{display:inline-block;width:14px;height:14px;margin-left:6px;font-size:12px;line-height:14px;color:#cfe8f5}
+.plus.small{position:relative;display:inline-block;left:0;top:0;width:20px;height:20px;margin-left:5px;border:1px solid var(--pv-border);border-radius:10px;font-size:12px;line-height:18px}
+.winctl{position:absolute;right:0;top:0;width:132px;height:38px}
+.winctl button{float:left;width:44px;height:38px}
+.winctl svg{display:block;margin:14px auto 0}
+
+.toolbar{position:absolute;left:0;right:0;top:38px;height:46px;background:var(--pv-surface);border-bottom:1px solid var(--pv-border)}
+.nav{position:absolute;top:10px;width:26px;height:26px}
+.nav svg{display:block;margin:6px auto 0}
+#nav-back{left:10px}
+#nav-forward{left:42px}
+#nav-reload{left:77px}
+#nav-home{left:111px}
+#nav-split{left:145px}
+.omnibox{position:absolute;left:183px;right:49px;top:4px;height:32px;border:1px solid var(--pv-border);border-radius:16px;background:var(--pv-bg)}
+.shield{position:absolute;left:15px;top:8px;height:14px;font-size:10px;line-height:14px;color:var(--pv-accent)}
+.shield svg{position:absolute;left:0;top:1px}
+.shield .count{position:absolute;left:16px;top:0}
+.omnibox input{position:absolute;left:49px;right:40px;top:3px;height:24px;margin:0;padding:0;border:0;background:transparent;color:var(--pv-text);font:13px/24px var(--pv-font)}
+.star{position:absolute;right:12px;top:8px;width:12px;height:14px}
+.menu{position:absolute;right:11px;top:13px;width:18px;height:18px}
+.menu svg{display:block;margin:4px auto 0}
+
+.statusbar{position:absolute;left:44px;right:0;bottom:0;height:21px;border-top:1px solid var(--pv-border);background:var(--pv-bg)}
+.statusbar span{position:absolute;left:12px;top:3px;right:12px;height:16px;font-size:11px;line-height:16px;color:var(--pv-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.ctx{position:absolute;z-index:50;left:0;top:0;width:176px;padding:6px 0;border:1px solid var(--pv-border);border-radius:10px;background:var(--pv-surface)}
+.ctx button{display:block;width:176px;height:30px;padding:0 14px;text-align:left;font-size:13px;line-height:30px;color:var(--pv-text)}
+.rail-btn.off{background:#2d1c24}
+.tab .mute{position:absolute;right:26px;top:6px;font-size:10px;line-height:20px;color:var(--pv-muted)}
+.tab.pinned .title{width:86px}
+
+.scrim{position:absolute;left:0;top:0;right:0;bottom:0;z-index:100;background:rgba(2,6,14,.62)}
+.dialog{position:absolute;left:50%;top:180px;width:420px;margin-left:-210px;padding:22px 24px 20px;border:1px solid var(--pv-border);border-radius:14px;background:var(--pv-surface)}
+.dialog h2{margin:0 0 10px;font-size:16px;line-height:22px;font-weight:700;color:var(--pv-text)}
+.dialog p{margin:0 0 16px;font-size:13px;line-height:19px;color:var(--pv-muted)}
+.dialog input{display:block;width:100%;height:34px;margin:0 0 16px;padding:0 12px;border:1px solid var(--pv-border);border-radius:8px;background:var(--pv-bg);color:var(--pv-text);font:13px/34px var(--pv-font)}
+.dlg-actions{height:34px;text-align:right}
+.dlg-actions button{display:inline-block;height:34px;min-width:80px;margin-left:10px;padding:0 16px;border:1px solid var(--pv-border);border-radius:8px;background:var(--pv-raised);font-size:13px;line-height:32px;color:var(--pv-text)}
+.dlg-actions button.primary{border-color:var(--pv-accent);background:var(--pv-accent);color:#04111d}
+
+.panel{position:absolute;right:0;top:84px;bottom:22px;width:330px;border-left:1px solid var(--pv-border);background:var(--pv-surface)}
+.panel-head{position:absolute;left:0;top:0;right:0;height:44px;border-bottom:1px solid var(--pv-border)}
+.panel-head span{position:absolute;left:16px;top:12px;font-size:15px;line-height:20px;font-weight:700;color:var(--pv-text)}
+.panel-head button{position:absolute;right:10px;top:10px;width:24px;height:24px;font-size:18px;line-height:24px;color:var(--pv-muted);text-align:center}
+#panel-filter{position:absolute;left:12px;right:12px;top:54px;height:32px;margin:0;padding:0 12px;border:1px solid var(--pv-border);border-radius:8px;background:var(--pv-bg);color:var(--pv-text);font:13px/32px var(--pv-font)}
+.panel-list{position:absolute;left:0;right:0;top:96px;bottom:48px;overflow:hidden}
+.prow{position:relative;height:48px;border-bottom:1px solid var(--pv-border)}
+.prow .t{position:absolute;left:16px;top:6px;width:250px;height:18px;font-size:13px;line-height:18px;color:var(--pv-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.prow .u{position:absolute;left:16px;top:25px;width:250px;height:16px;font-size:11px;line-height:16px;color:var(--pv-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.prow .rm{position:absolute;right:12px;top:12px;width:24px;height:24px;font-size:16px;line-height:24px;color:var(--pv-muted);text-align:center}
+.prow .bar{position:absolute;left:16px;top:43px;width:250px;height:3px;background:var(--pv-border)}
+.prow .bar .fill{height:3px;background:var(--pv-accent)}
+.prow .tg{position:absolute;right:12px;top:12px;min-width:44px;height:24px;font-size:12px;line-height:24px;color:var(--pv-accent);text-align:center;background:var(--pv-raised);border:1px solid var(--pv-border);border-radius:var(--pv-radius-control)}
+.pempty{padding:24px 16px;font-size:13px;line-height:19px;color:var(--pv-muted)}
+.panel-foot{position:absolute;left:0;right:0;bottom:0;height:48px;border-top:1px solid var(--pv-border)}
+.panel-foot button{position:absolute;right:12px;top:8px;height:32px;padding:0 14px;border:1px solid var(--pv-border);border-radius:8px;background:var(--pv-raised);font-size:12px;line-height:30px;color:var(--pv-text)}
+
+.findbar{position:absolute;top:92px;right:16px;width:380px;height:44px;z-index:20;border:1px solid var(--pv-accent);border-radius:12px;background:var(--pv-surface)}
+.findbar.shifted{right:346px}
+.findbar .ftext{position:absolute;left:14px;top:12px;width:170px;height:20px;font-size:13px;line-height:20px;color:var(--pv-text);white-space:nowrap;overflow:hidden}
+.findbar .fcount{position:absolute;left:190px;top:12px;width:70px;height:20px;font-size:12px;line-height:20px;color:var(--pv-muted)}
+.findbar button{position:absolute;top:8px;height:28px;border-radius:8px;font-size:16px;line-height:26px;color:var(--pv-text);text-align:center}
+#find-prev{left:262px;width:28px}
+#find-next{left:294px;width:28px}
+.findbar .done{left:328px;width:44px;font-size:12px;border:1px solid var(--pv-border)}
+
+.pscrim{position:absolute;left:0;top:0;right:0;bottom:0;z-index:90}
+.palette{position:absolute;left:50%;top:104px;width:600px;margin-left:-300px;border:1px solid var(--pv-accent);border-radius:12px;background:var(--pv-surface)}
+.ptext{height:38px;padding:0 14px;font-size:13px;line-height:38px;color:var(--pv-text);border-bottom:1px solid var(--pv-border)}
+.ptext.empty{color:var(--pv-muted)}
+.prow2{position:relative;height:30px;padding:0 14px;font-size:13px;line-height:30px;color:var(--pv-text)}
+.prow2.sel{background:#16233a}
+.prow2 .chord{position:absolute;right:14px;top:0;font-size:12px;color:var(--pv-muted)}
+
+/* interaction states (S089): one hover tint for every frame button, a red close, visible keyboard focus */
+.nav:hover,.menu:hover,.star:hover,.plus:hover,.rail-icon:hover,.rail-btn:hover,.svc:hover,.winctl button:hover,.avatar:hover{background:rgba(148,163,184,.16)}
+.nav.dim:hover{background:transparent}
+#win-close:hover{background:#c42b1c}
+.tab:hover{background:rgba(148,163,184,.10)}
+.tab.active:hover{background:var(--pv-surface)}
+.ctx button:hover,.prow:hover,.prow2:hover,.dlg-actions button:hover{background:#16233a}
+.nav:active,.plus:active,.winctl button:active,.ctx button:active{background:rgba(148,163,184,.28)}
+button:focus-visible,#address:focus-visible{outline:2px solid var(--pv-accent);outline-offset:-2px}
+
+/* Hide the sidebar: the rail goes and the top bar and status bar take its width */
+.norail .rail{display:none}
+.norail .top,.norail .statusbar{left:0}

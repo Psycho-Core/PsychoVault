@@ -69,11 +69,16 @@ public:
   void pointer_down(double x, double y);
   void pointer_up(double x, double y);
   void click(double x, double y);
+  // A secondary-button press: dispatches a cancelable contextmenu event at the node under the point.
+  void context_menu(double x, double y);
   void key(const std::string &key, const std::string &text);
   void key_up(const std::string &key);
   std::string edit_clipboard(bool cut);
   void paste_text(const std::string &text);
   void composition_start();
+  // Deliver a message from the broker to the page's script: calls the global function
+  // `psychoChromeState(message)` if the page defined one. Used by the browser chrome page.
+  void app_message(const Json &message);
   void composition_update(const std::string &preedit, size_t caret);
   void composition_commit(const std::string &text);
   void composition_cancel();
@@ -186,6 +191,8 @@ private:
   double last_activation_ms_ = -1e15;
   // Events that belong to an object rather than an element, keyed by handle.
   std::map<int, std::vector<Listener>> host_listeners_;
+  // el.onclick = fn and its siblings: the function currently set for (node, event type).
+  std::map<std::pair<int, std::string>, js::Value> handler_props_;
   bool media_wake_ = false;
   int next_media_source_ = 1, next_mse_ = 1;
   int next_media_revision_ = 1;

@@ -11,8 +11,34 @@ namespace {
 // NOT get: vault, proton, extensions - extension-less means extension-less.
 const ExposedEntry kShellProfile[] = {
     {Channel::Settings, "settings:get"}, {Channel::Settings, "settings:set"},
-    {Channel::History, "history:list"},  {Channel::Tab, "tab:new"},
+    {Channel::Settings, "settings:list"}, {Channel::History, "history:list"},
+    {Channel::Tab, "tab:new"},
     {Channel::Tab, "tab:activate"},      {Channel::Internal, "internal:list"},
+    {Channel::Lifecycle, "lifecycle:ping"},
+};
+
+// The settings page alone: everything a shell page gets, plus clearing history and the password vault.
+// No other page, shell or web, has the vault.
+const ExposedEntry kSettingsProfile[] = {
+    {Channel::Settings, "settings:get"}, {Channel::Settings, "settings:set"},
+    {Channel::Settings, "settings:list"}, {Channel::History, "history:list"},
+    {Channel::History, "history:clear"},  {Channel::Tab, "tab:new"},
+    {Channel::Tab, "tab:activate"},      {Channel::Internal, "internal:list"},
+    {Channel::Vault, "vault:status"},    {Channel::Vault, "vault:create"},
+    {Channel::Vault, "vault:unlock"},    {Channel::Vault, "vault:lock"},
+    {Channel::Vault, "vault:list"},      {Channel::Vault, "vault:add"},
+    {Channel::Vault, "vault:remove"},    {Channel::Vault, "vault:reveal"},
+    {Channel::Vault, "vault:copy"},      {Channel::Vault, "vault:generate"},
+    {Channel::Vault, "vault:backup"},    {Channel::Vault, "vault:restore"},
+    {Channel::Vault, "vault:import"},    {Channel::Vault, "vault:rekey"},
+    {Channel::Settings, "data:usage"},   {Channel::Settings, "data:clear"},
+    {Channel::Diagnostics, "diagnostics:report"}, {Channel::Diagnostics, "diagnostics:copy"},
+    {Channel::Lifecycle, "app:openlog"}, {Channel::Lifecycle, "app:relaunch"},
+    {Channel::Updates, "updates:check"}, {Channel::Updates, "updates:status"},
+    {Channel::Downloads, "downloads:pickdir"},
+    {Channel::Extensions, "extensions:list"},   {Channel::Extensions, "extensions:toggle"},
+    {Channel::Extensions, "extensions:remove"}, {Channel::Extensions, "extensions:addfolder"},
+    {Channel::Extensions, "extensions:restore"}, {Channel::Extensions, "proxy:status"},
     {Channel::Lifecycle, "lifecycle:ping"},
 };
 
@@ -37,10 +63,40 @@ const ExposedEntry kPrivateShellProfile[] = {
 // The new-tab app surface gets only the calls its address and tab controls need.
 // It has no settings, history, diagnostics, extension, vault or network facade.
 const ExposedEntry kNewTabProfile[] = {
+    {Channel::Ui, "ui:tiles"},
     {Channel::Tab, "tab:new"},
     {Channel::Tab, "tab:activate"},
     {Channel::Lifecycle, "lifecycle:ping"},
 };
+
+// The browser frame page: the tab, navigation and window actions the chrome needs, and nothing
+// else. Not exposed to any other page, including the new-tab and settings pages.
+const ExposedEntry kChromeProfile[] = {
+    {Channel::Tab, "tab:new"},     {Channel::Tab, "tab:activate"}, {Channel::Tab, "tab:close"},
+    {Channel::Tab, "tab:pin"},     {Channel::Tab, "tab:mute"},     {Channel::Tab, "tab:move"},
+    {Channel::Ui, "ui:overlay"},
+    {Channel::Rail, "rail:adblock"}, {Channel::Ui, "ui:dialog"}, {Channel::Ui, "ui:panel"},
+    {Channel::Bookmarks, "bookmarks:add"}, {Channel::Bookmarks, "bookmarks:remove"},
+    {Channel::History, "history:clear"}, {Channel::Find, "find:step"}, {Channel::Find, "find:close"},
+    {Channel::Ui, "palette:run"}, {Channel::Ui, "palette:close"}, {Channel::Downloads, "downloads:cancel"},
+    {Channel::Downloads, "downloads:remove"}, {Channel::Downloads, "downloads:clear"},
+    {Channel::Nav, "nav:go"},      {Channel::Nav, "nav:back"},     {Channel::Nav, "nav:forward"},
+    {Channel::Nav, "nav:reload"},  {Channel::Nav, "nav:home"},
+    {Channel::Win, "win:minimize"}, {Channel::Win, "win:maximize"}, {Channel::Win, "win:close"}, {Channel::Win, "win:private"},
+    {Channel::Extensions, "extensions:toggle"}, {Channel::Perf, "perf:sleep"},
+    {Channel::Ws, "ws:open"}, {Channel::Ws, "ws:new"}, {Channel::Ws, "ws:close"},
+    {Channel::Lifecycle, "lifecycle:ping"},
+};
+
+}  // namespace
+
+bool chrome_profile_allows(Channel channel, const std::string &method) {
+  for (const ExposedEntry &entry : kChromeProfile)
+    if (entry.channel == channel && method == entry.method) return true;
+  return false;
+}
+
+namespace {
 
 const ExposedEntry kPrivateDiagnosticsProfile[] = {
     {Channel::Internal, "internal:list"},
@@ -77,9 +133,15 @@ AppHost::AppHost(int tab_id, const InternalPage *page, Seams seams,
       count = sizeof(kCrashProfile) / sizeof(kCrashProfile[0]);
     } else if (page->category == "shell") {
       kind_ = PageKind::Shell;
-      if (page->name == "newtab") {
+      if (page->name == "chrome") {
+        profile = kChromeProfile;
+        count = sizeof(kChromeProfile) / sizeof(kChromeProfile[0]);
+      } else if (page->name == "newtab") {
         profile = kNewTabProfile;
         count = sizeof(kNewTabProfile) / sizeof(kNewTabProfile[0]);
+      } else if (page->name == "settings" && policy_ != RendererPolicy::Private) {
+        profile = kSettingsProfile;
+        count = sizeof(kSettingsProfile) / sizeof(kSettingsProfile[0]);
       } else if (policy_ == RendererPolicy::Private) {
         profile = kPrivateShellProfile;
         count = sizeof(kPrivateShellProfile) / sizeof(kPrivateShellProfile[0]);

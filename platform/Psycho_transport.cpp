@@ -2,6 +2,7 @@
 // and my HTTP framing. Nothing here resolves a hostname locally when a proxy is
 // meant to do it, and nothing here quietly connects direct when a tunnel fails.
 #include "Psycho_transport.hpp"
+#include "../engine/Psycho_encoding.hpp"
 #include <ctime>
 
 #ifdef _WIN32
@@ -734,7 +735,7 @@ Resource tunneled_fetch(const Url &url, const TunnelConfig &config, const std::s
     request.body = active_body;
     request.max_bytes = max_bytes;
     request.headers.emplace_back("Accept", "*/*");
-    request.headers.emplace_back("Accept-Encoding", "identity");
+    request.headers.emplace_back("Accept-Encoding", supported_encodings());
     request.headers.emplace_back("User-Agent", config.user_agent);
     if (!config.accept_language.empty())
       request.headers.emplace_back("Accept-Language", config.accept_language);
@@ -754,6 +755,24 @@ Resource tunneled_fetch(const Url &url, const TunnelConfig &config, const std::s
       out.ok = false;
       out.error = error;
       return out;
+    }
+    // A compressed body is undone here, with my own decoders, against the same size limit as any body. A
+    // body I cannot undo is a failed request that names why, not text that looks like noise.
+    for (auto it = response.headers.begin(); it != response.headers.end(); ++it) {
+      if (lower(it->first) != "content-encoding") continue;
+      const std::string encoding = it->second;
+      response.headers.erase(it);
+      if (!response.body.empty()) {
+        std::string decoded, decode_error;
+        if (!decode_content_encoding(encoding, response.body, max_bytes, decoded, decode_error)) {
+          out.ok = false;
+          out.error = "I could not decode that response (" + encoding + "): " + decode_error;
+          return out;
+        }
+        response.body = std::move(decoded);
+        response.bytes.assign(response.body.begin(), response.body.end());
+      }
+      break;
     }
     // I record a Strict-Transport-Security header only from an HTTPS answer, which
     // is the only place it can be trusted.

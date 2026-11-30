@@ -6,6 +6,10 @@
 #include "../platform/Psycho_host.hpp"
 #include "../platform/Psycho_transport.hpp"
 #include "../platform/Psycho_sandbox.hpp"
+#include "../runtime/settings/Psycho_settings.hpp"
+#include "../runtime/vault/Psycho_vault_service.hpp"
+#include "../engine/Psycho_encoding.hpp"
+#include "../platform/Psycho_dns.hpp"
 #include "../platform/Psycho_vault.hpp"
 #include "../platform/Psycho_spell.hpp"
 #include "Psycho_image_fixtures.hpp"
@@ -314,6 +318,8 @@ struct LoopbackProxy {
   // lets me make the next hop a different host, which is what the cookie and referer
   // rules are about.
   std::string location = "/moved";
+  // A Content-Encoding header to send with the reply, and the Accept-Encoding the client asked for.
+  std::string content_encoding;
   std::thread worker;
   // Each entry is the body of one reply, and `statuses` holds the matching status
   // lines, so I can serve a redirect and then the page behind it.
@@ -448,6 +454,7 @@ struct LoopbackProxy {
           text += "Location: " + location + "\r\nContent-Length: 0\r\n";
         else
           text += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        if (!content_encoding.empty()) text += "Content-Encoding: " + content_encoding + "\r\n";
         text += "Connection: close\r\n\r\n" + body;
         write_all(text.data(), text.size());
         shutdown(client, 2);
@@ -472,6 +479,23 @@ static pv::Bytes pvkdf(const char *password, const char *salt, uint32_t iteratio
   return pv::pbkdf2_sha256(pv::Bytes(password, password + std::strlen(password)),
                            pv::Bytes(salt, salt + std::strlen(salt)), iterations);
 }
+// Generated vectors for the content-decoding tests (made with Python's zlib; the decoders are my own).
+static const char *const kVec_hello_fixed_gzip = "1f8b08000000000002ffcb48cdc9c957c84090008088f9e511000000";
+static const char *const kVec_stored_zlib = "7801011100eeff73746f72656420626c6f636b20646174613bcd0677";
+static const char *const kVec_dynamic_gzip = "1f8b08000000000002ff85565b6e84300cbc0ada0bf402b4774917da22b1ec6a61ab1ebf529c909989033f3c12c78cc7639b619cb7d03dc7edf55cbaafd772dda6fbd27d87db2d74fd30fd7ee4bdeb1cd6f5fdf277c90b9f633918e6c74f0093f1b14ef31d1c0ef133762d66fbf6fe50f6fab7f875436207ed79b74d16f6ed88c60c085346c26f5530c917dfaac89196f841f36acbc5ccd0e66f2567f2aa51641cbcc9e8d29bb9ef21f8ec3b19204c7585c91b30f7d947be478b78298195a7b8014450b61814730ab431225b3b64a3a12a2fd105bd4adbf613879c1a6102833124784d2453708eb239a07dd985268c1dcaa84d0a0ac3a3d3db21e160c4508f10bb10558c28b1f682deea03423d014519e3b38b4168aa65661e1a12cacb585a94e04a4f0845db9a9d8412a142ab83b76d802ce828608e034a9080712738914e9564b763712f22156193d651a022d7fee79f3a933750264280ce8602544a292634941e2733875326aefdc9841d17955545a665849142bcdc43907aaf71b5261d374d3eaf29f3e352d520898800742de304160fff04aa0e005cba139babc32b6e2c6b4931291b1576d41d1b2a270570e5f8edb5314e7068d9b55224c90c0788339ab179558e24499c1ea4a53f9d6c2a14142bb1e19e6efd5854ff5f823805f20ffcf2bff6da0a0000";
+static const char *const kVec_dynamic_zlib = "789c85565b7283300cbc0a930bf402b477a181b69921241348a7c7ef8c65e3dd954c7e78d8b258ad5612e3346f43f798b6e763e9be9ecb79bbdc96ee7bb85e87ae1f2fbf1f65ef3c0febfa7efa3b9585cfa91e1ce6fbcf0026d37dbdcc377038a6cfd8b59aeddbfb43ddebdfd2d70d891db4e7dd365bd8b7131a33204c0509bfb960b22fbeb9c89196f441f36acbd5ccd0966f6567f2aa51141cbcc9e8f29bb9ef21f8e23b1b204c7585c91b31f7c547b9278b74a981d5a7b4014450b61814730ab431225b3b64a3a1aa28d115bd4adbf633879c1a610283312478cd24537081b239a07d3984268c1dcaa84d0a0a23a233da21e160c4508f10bb10558d28b1f682defc01a19e80a28cf139c42034799999878684ca32961625d8e909a1685bb393502254683e78db06c8828e02e638a0040918778217d271490e3b16f722521136691d052a72ed7ff1a957f206ca4408d0d950804a29c58486d2e364e670cac4753c99b0e3a2b25c645a461829c4cb3d04a98f1a576bd271d3e4f39ab2382e550d92880840d7324e60f1f04fc07500e0329cd85c1d517163594b8a49d9a8b0a3eed8503929802b276eaf8d718243cbae4e9124331c20c168c6e6e51c4992383d480b759a70b2a95050acc44678baf563e1febf04710ee41f01f8d568";
+static const char *const kVec_dynamic_raw = "85565b6e84300cbc0ada0bf402b4774917da22b1ec6a61ab1ebf529c909989033f3c12c78cc7639b619cb7d03dc7edf55cbaafd772dda6fbd27d87db2d74fd30fd7ee4bdeb1cd6f5fdf277c90b9f633918e6c74f0093f1b14ef31d1c0ef133762d66fbf6fe50f6fab7f875436207ed79b74d16f6ed88c60c085346c26f5530c917dfaac89196f841f36acbc5ccd0e66f2567f2aa51641cbcc9e8d29bb9ef21f8ec3b19204c7585c91b30f7d947be478b78298195a7b8014450b61814730ab431225b3b64a3a12a2fd105bd4adbf613879c1a6102833124784d2453708eb239a07dd985268c1dcaa84d0a0ac3a3d3db21e160c4508f10bb10558c28b1f682deea03423d014519e3b38b4168aa65661e1a12cacb585a94e04a4f0845db9a9d8412a142ab83b76d802ce828608e034a9080712738914e9564b763712f22156193d651a022d7fee79f3a933750264280ce8602544a292634941e2733875326aefdc9841d17955545a665849142bcdc43907aaf71b5261d374d3eaf29f3e352d520898800742de304160fff04aa0e005cba139babc32b6e2c6b4931291b1576d41d1b2a270570e5f8edb5314e7068d9b55224c90c0788339ab179558e24499c1ea4a53f9d6c2a14142bb1e19e6efd5854ff5f823805f20f";
+static const char *const kVec_two_members = "1f8b08000000000002ff4bcb2c2a2e510000fc7af11c060000001f8b08000000000002ff2b4e4dcecf4b010069111fb606000000";
+static const char *const kVec_empty_gzip = "1f8b08000000000002ff03000000000000000000";
+static const char *const kVec_bomb = "1f8b08000000000002ffedc13101000000c2a0f54f6d067fa00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080d7007b58e05c400d0300";
+static const char *const kVec_dyn_plain = "64656c74612072657475726e2066756e6374696f6e2067616d6d61203c6469763e2072657475726e20636c6173733d2278222072657475726e20626574612072657475726e20616c70686120636c6173733d22782220657073696c6f6e2066756e6374696f6e2064656c74612064656c746120636c6173733d2278222066756e6374696f6e2066756e6374696f6e20636c6173733d227822203c2f6469763e2067616d6d612064656c74612067616d6d612066756e6374696f6e203c2f6469763e20616c70686120626574612067616d6d612072657475726e20616c70686120657073696c6f6e20616c70686120657073696c6f6e20636c6173733d2278222072657475726e203c2f6469763e203c2f6469763e203c2f6469763e2072657475726e20636c6173733d2278222067616d6d61203c6469763e206265746120616c7068612067616d6d6120636c6173733d2278222064656c746120657073696c6f6e203c2f6469763e20657073696c6f6e203c2f6469763e2066756e6374696f6e203c2f6469763e2072657475726e203c6469763e2066756e6374696f6e2072657475726e203c2f6469763e2072657475726e2064656c7461203c6469763e20616c70686120657073696c6f6e2072657475726e2067616d6d61203c6469763e2066756e6374696f6e2072657475726e2072657475726e20626574612064656c74612072657475726e20657073696c6f6e20657073696c6f6e2062657461206265746120636c6173733d22782220636c6173733d2278222062657461203c6469763e2062657461203c2f6469763e2067616d6d6120616c70686120657073696c6f6e203c2f6469763e203c2f6469763e206265746120616c7068612072657475726e2072657475726e20616c706861203c2f6469763e2072657475726e203c6469763e2066756e6374696f6e20657073696c6f6e2066756e6374696f6e2064656c746120616c70686120657073696c6f6e20616c706861206265746120626574612072657475726e2066756e6374696f6e20616c7068612064656c7461203c2f6469763e20657073696c6f6e2072657475726e20657073696c6f6e2067616d6d6120616c706861203c6469763e203c6469763e203c6469763e2067616d6d61203c2f6469763e203c2f6469763e20636c6173733d2278222066756e6374696f6e203c2f6469763e2072657475726e2066756e6374696f6e20626574612072657475726e2066756e6374696f6e20657073696c6f6e203c2f6469763e2064656c746120657073696c6f6e203c2f6469763e20657073696c6f6e2066756e6374696f6e20657073696c6f6e2066756e6374696f6e203c6469763e20616c706861203c2f6469763e2072657475726e203c6469763e20616c706861203c2f6469763e2072657475726e2072657475726e2067616d6d6120616c706861203c6469763e20636c6173733d227822203c6469763e203c6469763e2072657475726e20657073696c6f6e20636c6173733d22782220616c7068612072657475726e20616c70686120616c706861203c6469763e20657073696c6f6e20636c6173733d22782220657073696c6f6e2072657475726e2072657475726e203c6469763e2067616d6d61203c6469763e2067616d6d61203c6469763e203c6469763e2072657475726e20657073696c6f6e20657073696c6f6e203c2f6469763e206265746120616c7068612072657475726e2067616d6d6120657073696c6f6e2066756e6374696f6e2064656c746120657073696c6f6e2064656c7461203c6469763e2067616d6d61203c2f6469763e206265746120626574612072657475726e203c6469763e203c6469763e2064656c746120636c6173733d2278222067616d6d612062657461203c6469763e2064656c74612072657475726e20636c6173733d22782220657073696c6f6e2064656c7461206265746120616c7068612066756e6374696f6e2064656c7461203c6469763e2072657475726e2067616d6d6120657073696c6f6e203c6469763e20626574612072657475726e203c6469763e2072657475726e2067616d6d61203c2f6469763e20657073696c6f6e2066756e6374696f6e20657073696c6f6e20636c6173733d227822203c6469763e203c2f6469763e20657073696c6f6e203c2f6469763e2072657475726e203c2f6469763e20616c706861203c2f6469763e2067616d6d612064656c746120616c70686120636c6173733d2278222072657475726e2066756e6374696f6e203c2f6469763e2066756e6374696f6e2064656c746120616c70686120636c6173733d2278222066756e6374696f6e20657073696c6f6e2066756e6374696f6e203c6469763e2064656c746120626574612072657475726e20657073696c6f6e20626574612064656c746120616c70686120616c7068612066756e6374696f6e2064656c7461203c2f6469763e2072657475726e20616c70686120616c70686120636c6173733d22782220626574612067616d6d612066756e6374696f6e20657073696c6f6e2064656c746120616c7068612066756e6374696f6e2066756e6374696f6e203c2f6469763e20616c7068612072657475726e2062657461203c6469763e2067616d6d6120657073696c6f6e2066756e6374696f6e20636c6173733d22782220616c706861203c6469763e2064656c74612064656c746120626574612066756e6374696f6e20626574612067616d6d612064656c746120657073696c6f6e2067616d6d6120616c70686120636c6173733d2278222072657475726e203c2f6469763e20616c70686120657073696c6f6e2064656c746120657073696c6f6e2072657475726e2066756e6374696f6e2066756e6374696f6e203c2f6469763e20616c70686120636c6173733d227822203c6469763e20616c70686120616c7068612067616d6d6120616c706861206265746120616c706861206265746120636c6173733d22782220616c70686120626574612066756e6374696f6e2066756e6374696f6e20636c6173733d227822203c6469763e2067616d6d61203c6469763e2062657461203c6469763e203c2f6469763e203c2f6469763e2072657475726e20657073696c6f6e203c6469763e20657073696c6f6e2064656c7461203c6469763e203c2f6469763e20626574612067616d6d612066756e6374696f6e20616c706861203c2f6469763e20626574612072657475726e2067616d6d6120616c706861203c6469763e20636c6173733d2278222072657475726e2066756e6374696f6e203c2f6469763e20616c7068612072657475726e203c2f6469763e20616c706861203c6469763e20636c6173733d227822203c6469763e203c2f6469763e203c2f6469763e20636c6173733d22782220616c7068612064656c74612064656c74612066756e6374696f6e20657073696c6f6e2072657475726e2062657461203c2f6469763e2064656c7461203c2f6469763e2067616d6d6120616c706861203c6469763e203c6469763e2066756e6374696f6e20657073696c6f6e206265746120636c6173733d22782220626574612066756e6374696f6e203c2f6469763e2062657461203c6469763e2072657475726e2066756e6374696f6e20626574612072657475726e20616c70686120636c6173733d2278222067616d6d612064656c7461203c2f6469763e20616c7068612066756e6374696f6e20626574612072657475726e2062657461203c2f6469763e2067616d6d6120616c706861203c6469763e206265746120616c706861206265746120636c6173733d22782220657073696c6f6e";
+
+static std::string from_hex(const char *hex) {
+  std::string out;
+  for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) out.push_back(char(std::stoi(std::string(hex + i, 2), nullptr, 16)));
+  return out;
+}
+
 int main() {
   CHECK(parse_url("https://example.com/a/../b?x=1#f")->href() == "https://example.com/b?x=1#f");
   CHECK(parse_url("http://example.com:80/")->href() == "http://example.com/");
@@ -539,6 +563,15 @@ int main() {
   CHECK(js_eval("(function(x){return x*x})(7)") == "49");
   CHECK(js_eval("[1,2,3].map(x=>x*2).join(',')") == "2,4,6");
   CHECK(js_eval("var n=0;for(var i=0;i<10;i++)n+=i;n") == "45");
+  // var is function-scoped: it survives the block, loop or try it was declared in.
+  CHECK(js_eval("if(true){var q=7}q") == "7");
+  CHECK(js_eval("try{var t=3}catch(e){}t") == "3");
+  CHECK(js_eval("(function(){for(var i=0;i<3;i++){var w=i}return w+':'+i}())") == "2:3");
+  CHECK(js_eval("(function(){if(false){var u=1}return typeof u}())") == "undefined");
+  // for-in and for-of over an existing variable, and a declared one that was never hoisted.
+  CHECK(js_eval("var o={a:1,b:2},r='',k;for(k in o)r+=k;r") == "ab");
+  CHECK(js_eval("var r2='';for(var m in {x:1,y:2})r2+=m;r2") == "xy");
+  CHECK(js_eval("var r3=0,v;for(v of [1,2,3])r3+=v;r3") == "6");
   CHECK(js_eval("JSON.stringify({a:1,b:[true,null]})") == "{\"a\":1,\"b\":[true,null]}");
   CHECK(js_eval("try{throw new Error('ok')}catch(e){e.message}") == "ok");
   CHECK(js_eval("function f(n){return n<2?1:n*f(n-1)}f(6)") == "720");
@@ -850,6 +883,30 @@ int main() {
           opacity = std::min(opacity, command.num("opacity", 1));
       return opacity;
     };
+    // A chrome page's script receives broker state through psychoChromeState(message); a page with
+    // no such function ignores the message, and a throwing handler cannot take the page down.
+    {
+      Page chrome_page;
+      chrome_page.load(*parse_url("psychovault://chrome/"),
+          "<!doctype html><div id=out>none</div><script>"
+          "function psychoChromeState(m){document.getElementById('out').textContent="
+          "m.address+'|'+m.tabs.length+'|'+m.tabs[1].title+'|'+(m.loading?'busy':'idle');}</script>");
+      chrome_page.render(200, 100, 0);
+      auto message = Json::parse(R"({"address":"a.test","loading":true,"tabs":[{"title":"one"},{"title":"two"}]})");
+      CHECK(message.has_value());
+      chrome_page.app_message(*message);
+      chrome_page.render(200, 100, 0);
+      CHECK(chrome_page.doc.text_content(chrome_page.doc.by_id("out")) == "a.test|2|two|busy");
+      Page silent;
+      silent.load(*parse_url("psychovault://chrome/"), "<!doctype html><div id=out>none</div>");
+      silent.app_message(*message); // no handler: nothing happens
+      CHECK(silent.doc.text_content(silent.doc.by_id("out")) == "none");
+      Page throwing;
+      throwing.load(*parse_url("psychovault://chrome/"),
+          "<!doctype html><div id=out>ok</div><script>function psychoChromeState(m){throw new Error('x');}</script>");
+      throwing.app_message(*message);
+      CHECK(throwing.doc.text_content(throwing.doc.by_id("out")) == "ok");
+    }
     Page animation;
     animation.load(*parse_url("https://animation.test/"),
         "<!doctype html><style>body{margin:0}@keyframes fade{from{opacity:0}to{opacity:1}}"
@@ -1224,6 +1281,107 @@ int main() {
     CHECK(frame);
     CHECK(image);
     CHECK(host.pump() == false);
+  }
+  // A press goes to the topmost painted element, not the smallest box: a menu over a button
+  // receives it, a later sibling beats an earlier one, and the innermost element of the winner
+  // is still the target (the engine reports the text node under the pointer, so handlers see the
+  // press bubble up through the element).
+  {
+    auto presses = [&](double x, double y) {
+      Page layered;
+      layered.load(*parse_url("https://local.test/"),
+        "<style>body{margin:0}#under{position:absolute;left:0;top:0;width:60px;height:20px;background:#222}"
+        "#menu{position:absolute;z-index:5;left:0;top:0;width:200px;height:100px;background:#eee}"
+        "#item{display:block;width:100px;height:30px;background:#ccc}"
+        "#later{position:absolute;left:300px;top:0;width:50px;height:50px;background:#00f}"
+        "#earlier{position:absolute;left:300px;top:0;width:50px;height:50px;background:#f00}</style>"
+        "<button id=under>under</button><div id=menu><span id=item>Pin</span></div>"
+        "<div id=earlier></div><div id=later></div>"
+        "<script>['under','menu','item','later','earlier'].forEach(function(n){"
+        "document.getElementById(n).addEventListener('click',function(e){document.title+=n+';';});});</script>");
+      layered.render(400, 200, 0);
+      layered.click(x, y);
+      return layered.render(400, 200, 0).str("title");
+    };
+    const std::string over_button = presses(10, 10);
+    CHECK(over_button.find("item;") != std::string::npos && over_button.find("menu;") != std::string::npos);
+    CHECK(over_button.find("under;") == std::string::npos);
+    CHECK(presses(150, 80).find("menu;") != std::string::npos);
+    const std::string stacked = presses(320, 20);
+    CHECK(stacked.find("later;") != std::string::npos && stacked.find("earlier;") == std::string::npos);
+  }
+  // document.activeElement names the focused element (the body when none), and Enter or Space on a
+  // focused button presses it like a click, without submitting a form it is not a submit button of.
+  {
+    Page keys;
+    keys.load(*parse_url("https://local.test/"),
+      "<form><button type=button id=plain>Plain</button><button id=send>Send</button></form>"
+      "<script>var log='';document.getElementById('plain').addEventListener('click',function(){log+='plain;';});"
+      "document.getElementById('send').addEventListener('click',function(){log+='send;';});"
+      "document.addEventListener('keyup',function(){document.title=log+'|'+document.activeElement.id;});</script>");
+    keys.render(300, 100, 0);
+    keys.key("Tab", "");
+    keys.key("Enter", "");
+    keys.key_up("Enter");
+    CHECK(keys.render(300, 100, 0).str("title") == "plain;|plain");
+    keys.key("Tab", "");
+    keys.key("Space", "");
+    keys.key_up("Space");
+    CHECK(keys.render(300, 100, 0).str("title") == "plain;send;|send");
+  }
+  // Queries find only what is still in the document, in document order.
+  {
+    Page order;
+    order.load(*parse_url("https://local.test/"),
+      "<div id=d><i class=x id=a></i></div>"
+      "<script>var d=document.getElementById('d'),a=document.getElementById('a');"
+      "var b=document.createElement('i');b.className='x';b.id='b';d.insertBefore(b,a);"
+      "var first=document.querySelectorAll('.x')[0].id;"
+      "d.removeChild(a);"
+      "document.title=first+','+document.querySelectorAll('.x').length+','+(document.getElementById('a')===null);</script>");
+    CHECK(order.render(200, 100, 0).str("title") == "b,1,true");
+  }
+  // Tree walking and removeChild: a page can empty a container with while(firstChild).
+  {
+    Page tree;
+    tree.load(*parse_url("https://local.test/"),
+      "<div id=t> <span id=a>A</span> text <b id=b>B</b> </div>"
+      "<script>var t=document.getElementById('t'),out=[];"
+      "out.push(t.firstChild.nodeType===undefined?'x':'node');"
+      "out.push(document.getElementById('a').nextElementSibling.id);"
+      "out.push(document.getElementById('b').previousElementSibling.id);"
+      "out.push(t.lastElementChild.id+t.childElementCount);"
+      "out.push(document.getElementById('a').previousSibling===t.firstChild?'first':'other');"
+      "var n=0;while(t.firstChild){t.removeChild(t.firstChild);n++;}"
+      "out.push(n+':'+t.childNodes.length);"
+      "try{t.removeChild(document.getElementById('t'))}catch(e){out.push('threw')}"
+      "document.title=out.join(',');</script>");
+    CHECK(tree.render(300, 100, 0).str("title") == "node,b,a,b2,first,5:0,threw");
+  }
+  // Web APIs a real page (the reference settings page) relies on.
+  {
+    Page web;
+    web.load(*parse_url("https://local.test/"),
+      "<div id=d><i id=i1>1</i></div><select id=sel><option value=a>A</option><option value=b>B</option></select>"
+      "<button id=b>b</button><p id=h hidden>x</p>"
+      "<script>var out=[];"
+      "var d=document.getElementById('d');"
+      "d.prepend(document.createElement('u'));"
+      "d.insertBefore(document.createElement('s'),document.getElementById('i1'));"
+      "d.insertAdjacentHTML('beforeend','<b>z</b>');"
+      "out.push(d.childNodes.length+d.firstChild.tagName+d.lastChild.tagName);"
+      "var c=d.cloneNode(true);out.push(c.childNodes.length+':'+(c.parentNode===null));"
+      "d.replaceChildren();out.push(d.childNodes.length);"
+      "out.push(document.getElementById('sel').options.length);"
+      "var n=0;var b=document.getElementById('b');b.onclick=function(){n++};b.onclick=function(){n+=10};"
+      "b.click();out.push(n);"
+      "out.push(Array.isArray([])+':'+Array.isArray({})+':'+Number.isInteger(3)+':'+Number.isInteger(3.5)+':'+Number.isInteger('3'));"
+      "var h=document.getElementById('h');out.push(h.hidden);h.hidden=false;out.push(h.hasAttribute('hidden'));"
+      "document.body.classList.toggle('a',false);document.body.classList.toggle('b',true);"
+      "out.push(document.body.className);"
+      "var seen=0;window.addEventListener('click',function(){seen++});document.getElementById('b').click();out.push(seen);"
+      "document.title=out.join(',');</script>");
+    CHECK(web.render(300, 200, 0).str("title") == "4UB,4:true,0,2,10,true:false:true:false:false,true,false,b,1");
   }
   // UiPseudoClassInteractionMatrix covers interaction state, structural pseudos,
   // Keyboard navigation through the host's separate scroll-key path also
@@ -2145,6 +2303,53 @@ int main() {
     CHECK(proxy.seen_host == "example.test");
   }
   {
+    // S102 through the real transport: the request offers gzip and deflate, a gzip reply is decoded, the
+    // Content-Encoding header is consumed, a damaged body fails by name, and a bomb stops at the limit.
+    const std::string dyn = from_hex(kVec_dyn_plain);
+    LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", from_hex(kVec_dynamic_gzip)}});
+    proxy.content_encoding = "gzip";
+    TunnelConfig config;
+    config.proxy.scheme = "socks5";
+    config.proxy.host = "127.0.0.1";
+    config.proxy.port = proxy.port;
+    config.user_agent = "PsychoVault-test";
+    Resource out = tunneled_fetch(*parse_url("http://encoded.test/page"), config, "GET", "", "", 5000, kMaxResourceBytes);
+    CHECK(out.ok && out.text == dyn);
+    CHECK(proxy.requests.size() == 1 && proxy.requests[0].find("Accept-Encoding: gzip, deflate") != std::string::npos);
+  }
+  {
+    std::string damaged = from_hex(kVec_dynamic_gzip);
+    damaged[damaged.size() / 2] ^= 0x10;
+    LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", damaged}});
+    proxy.content_encoding = "gzip";
+    TunnelConfig config;
+    config.proxy.scheme = "socks5";
+    config.proxy.host = "127.0.0.1";
+    config.proxy.port = proxy.port;
+    Resource out = tunneled_fetch(*parse_url("http://encoded.test/page"), config, "GET", "", "", 5000, kMaxResourceBytes);
+    CHECK(!out.ok && out.error.find("could not decode") != std::string::npos);
+  }
+  {
+    LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", from_hex(kVec_bomb)}});
+    proxy.content_encoding = "gzip";
+    TunnelConfig config;
+    config.proxy.scheme = "socks5";
+    config.proxy.host = "127.0.0.1";
+    config.proxy.port = proxy.port;
+    Resource out = tunneled_fetch(*parse_url("http://encoded.test/page"), config, "GET", "", "", 5000, 100000);
+    CHECK(!out.ok && out.error.find("larger than I will hold") != std::string::npos);
+  }
+  {
+    LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", "whatever"}});
+    proxy.content_encoding = "br";
+    TunnelConfig config;
+    config.proxy.scheme = "socks5";
+    config.proxy.host = "127.0.0.1";
+    config.proxy.port = proxy.port;
+    Resource out = tunneled_fetch(*parse_url("http://encoded.test/page"), config, "GET", "", "", 5000, kMaxResourceBytes);
+    CHECK(!out.ok && out.error.find("cannot undo: br") != std::string::npos);
+  }
+  {
     // A redirect to another host must not carry the first host's cookies, and my
     // Referer has to name the page that sent me rather than the page I am fetching.
     LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{
@@ -2780,6 +2985,379 @@ int main() {
     local_scheme.host = "";
     local_scheme.path = "/etc/passwd";
     CHECK(policy_blocks(policy, local_scheme, reason));
+  }
+  // ---- P4/S100: name resolution policy, with a fake system resolver so nothing touches the network.
+  {
+    IpAddress ip;
+    auto lit = [&](const char *text) { return parse_ip_literal(text, ip); };
+    CHECK(lit("192.168.1.10") && !ip.v6 && ip.text == "192.168.1.10");
+    CHECK(!lit("256.1.1.1") && !lit("1.2.3") && !lit("1.2.3.4.5") && !lit("01.2.3.4") && !lit("1.2.3.04") && !lit("a.b.c.d"));
+    CHECK(lit("::1") && ip.v6 && ip.text == "::1");
+    CHECK(lit("::") && ip.text == "::");
+    CHECK(lit("[2001:DB8:0:0:0:0:0:1]") && ip.text == "2001:db8::1");
+    CHECK(lit("2001:0db8:0000:0000:0001:0000:0000:0001") && ip.text == "2001:db8::1:0:0:1");  // the longest zero run is compressed, the first on a tie
+    CHECK(lit("::ffff:1.2.3.4") && ip.text == "::ffff:102:304");
+    CHECK(lit("1:2:3:4:5:6:7:8") && ip.text == "1:2:3:4:5:6:7:8");
+    CHECK(lit("1::") && ip.text == "1::");
+    CHECK(!lit(":::") && !lit("1::2::3") && !lit("12345::1") && !lit("1:2:3:4:5:6:7") && !lit("1:2:3:4:5:6:7:8:9") &&
+          !lit("fe80::1%eth0") && !lit(":1:2:3:4:5:6:7") && !lit("1:2:3:4:5:6:7:") && !lit("g::1") && !lit("localhost") && !lit(""));
+    std::string why;
+    CHECK(valid_host_name("example.com", why) && valid_host_name("a-b.c_d.example.", why) && valid_host_name("xn--bcher-kva.example", why));
+    CHECK(!valid_host_name("", why) && !valid_host_name("a..b", why) && !valid_host_name("-a.com", why) && !valid_host_name("a-.com", why) &&
+          !valid_host_name("exa mple.com", why) && !valid_host_name(std::string(64, 'a') + ".com", why) &&
+          !valid_host_name(std::string(260, 'a'), why) && !valid_host_name("bad\x01.com", why));
+
+    HostsFile hosts;
+    hosts.parse("# a comment\n127.0.0.1 localhost LocalHost.localdomain # trailing\n::1 localhost\n\n10.0.0.5   intranet.test\nnot-an-ip bogus.test\n10.0.0.6 bad..name ok.test\n");
+    CHECK(hosts.lookup("LOCALHOST").size() == 2 && hosts.lookup("localhost.localdomain").size() == 1);
+    CHECK(hosts.lookup("intranet.test").size() == 1 && hosts.lookup("intranet.test.")[0].text == "10.0.0.5");
+    CHECK(hosts.lookup("bogus.test").empty() && hosts.lookup("ok.test").size() == 1 && hosts.lookup("missing.test").empty());
+
+    uint64_t clock = 1000;
+    int system_calls = 0;
+    std::map<std::string, std::vector<IpAddress>> zone;
+    zone["dual.test"] = {{false, "1.1.1.1"}, {false, "1.1.1.2"}, {true, "2001:db8::1"}, {true, "2001:db8::2"}};
+    zone["v4.test"] = {{false, "9.9.9.9"}};
+    DnsResolver::Seams seams;
+    seams.now_ms = [&] { return clock; };
+    seams.system = [&](const std::string &name, std::vector<IpAddress> &out, DnsFailure &failure) {
+      ++system_calls;
+      if (name == "slow.test") { failure = {"dns.timeout", "timed out"}; return false; }
+      const auto found = zone.find(name);
+      if (found == zone.end()) { failure = {"dns.not-found", "no such name"}; return false; }
+      out = found->second;
+      return true;
+    };
+    DnsResolver resolver(seams);
+    std::vector<IpAddress> out;
+    DnsFailure failure;
+    // A literal and a hosts entry never reach the system resolver.
+    CHECK(resolver.resolve("10.1.2.3", out, failure) && out.size() == 1 && system_calls == 0);
+    resolver.set_hosts(hosts);
+    CHECK(resolver.resolve("intranet.test", out, failure) && out[0].text == "10.0.0.5" && system_calls == 0);
+    // Families alternate so one dead family costs one attempt (the answer started with IPv4).
+    CHECK(resolver.resolve("Dual.Test", out, failure) && out.size() == 4 && !out[0].v6 && out[1].v6 && !out[2].v6 && out[3].v6 && system_calls == 1);
+    // A second ask is served from the cache until the TTL passes.
+    CHECK(resolver.resolve("dual.test", out, failure) && system_calls == 1);
+    clock += 59000;
+    CHECK(resolver.resolve("dual.test", out, failure) && system_calls == 1);
+    clock += 2000;
+    CHECK(resolver.resolve("dual.test", out, failure) && system_calls == 2);
+    // A failure is remembered briefly (negative cache), then asked again.
+    CHECK(!resolver.resolve("gone.test", out, failure) && failure.code == "dns.not-found" && system_calls == 3);
+    CHECK(!resolver.resolve("gone.test", out, failure) && failure.code == "dns.not-found" && system_calls == 3);
+    clock += 11000;
+    CHECK(!resolver.resolve("gone.test", out, failure) && system_calls == 4);
+    // A timeout says nothing about the name, so it is not cached.
+    CHECK(!resolver.resolve("slow.test", out, failure) && failure.code == "dns.timeout" && system_calls == 5);
+    CHECK(!resolver.resolve("slow.test", out, failure) && system_calls == 6);
+    // Bad names fail before any lookup.
+    CHECK(!resolver.resolve("bad..name", out, failure) && failure.code == "dns.invalid-name" && system_calls == 6);
+    // A proxied name is never resolved here.
+    const int before = system_calls;
+    CHECK(!resolver.resolve_for_connection("secret.example", true, out, failure) && failure.code == "dns.remote" && system_calls == before);
+    CHECK(resolver.resolve_for_connection("v4.test", false, out, failure) && out[0].text == "9.9.9.9");
+    // Preferences.
+    DnsPolicy v6_only; v6_only.preference = AddressPreference::IPv6Only;
+    resolver.set_policy(v6_only);
+    CHECK(resolver.resolve("dual.test", out, failure) && out.size() == 2 && out[0].v6 && out[1].v6);
+    CHECK(!resolver.resolve("v4.test", out, failure) && failure.code == "dns.no-address");
+    CHECK(!resolver.resolve("1.2.3.4", out, failure) && failure.code == "dns.no-address");
+    DnsPolicy prefer6; prefer6.preference = AddressPreference::PreferIPv6;
+    resolver.set_policy(prefer6);
+    CHECK(resolver.resolve("dual.test", out, failure) && out.size() == 4 && out[0].v6 && out[1].v6 && !out[2].v6 && !out[3].v6);
+    DnsPolicy small; small.max_entries = 2;
+    resolver.set_policy(small);
+    resolver.resolve("dual.test", out, failure); resolver.resolve("v4.test", out, failure); resolver.resolve("gone2.test", out, failure);
+    CHECK(resolver.cached() <= 2);
+  }
+  // ---- P4/S102: content decoding. Vectors were produced by Python's zlib; the decoders are my own.
+  {
+    std::string out, err;
+    const std::string dyn = from_hex(kVec_dyn_plain);
+    CHECK(dyn.size() == 2778);
+    CHECK(gzip_decode(from_hex(kVec_hello_fixed_gzip), 1 << 20, out, err) && out == "hello hello hello");
+    CHECK(zlib_decode(from_hex(kVec_stored_zlib), 1 << 20, out, err) && out == "stored block data");
+    CHECK(gzip_decode(from_hex(kVec_dynamic_gzip), 1 << 20, out, err) && out == dyn);
+    CHECK(zlib_decode(from_hex(kVec_dynamic_zlib), 1 << 20, out, err) && out == dyn);
+    size_t used = 0;
+    const std::string raw = from_hex(kVec_dynamic_raw);
+    CHECK(inflate_raw(reinterpret_cast<const uint8_t *>(raw.data()), raw.size(), 1 << 20, out = "", used, err) && out == dyn && used == raw.size());
+    CHECK(gzip_decode(from_hex(kVec_two_members), 1 << 20, out, err) && out == "first second");
+    CHECK(gzip_decode(from_hex(kVec_empty_gzip), 1 << 20, out, err) && out.empty());
+    // Checksums are the guard against damage: flipping one body byte must be refused, with the reason named.
+    std::string damaged = from_hex(kVec_dynamic_gzip);
+    damaged[damaged.size() / 2] ^= 0x10;
+    CHECK(!gzip_decode(damaged, 1 << 20, out, err) && !err.empty());
+    std::string wrong_crc = from_hex(kVec_dynamic_gzip);
+    wrong_crc[wrong_crc.size() - 8] ^= 1;
+    CHECK(!gzip_decode(wrong_crc, 1 << 20, out, err) && err.find("checksum") != std::string::npos);
+    std::string wrong_adler = from_hex(kVec_dynamic_zlib);
+    wrong_adler.back() ^= 1;
+    CHECK(!zlib_decode(wrong_adler, 1 << 20, out, err) && err.find("checksum") != std::string::npos);
+    // Truncation anywhere is an error, never a partial success.
+    const std::string whole = from_hex(kVec_dynamic_gzip);
+    for (size_t cut : {size_t(0), size_t(5), size_t(12), whole.size() / 2, whole.size() - 9, whole.size() - 1})
+      CHECK(!gzip_decode(whole.substr(0, cut), 1 << 20, out, err));
+    CHECK(!gzip_decode("not gzip at all, just text", 1 << 20, out, err) && err.find("gzip") != std::string::npos);
+    // A 200 KB bomb in 229 bytes: the output limit stops it.
+    CHECK(gzip_decode(from_hex(kVec_bomb), 1 << 20, out, err) && out.size() == 200000);
+    CHECK(!gzip_decode(from_hex(kVec_bomb), 100000, out, err) && err.find("larger than I will hold") != std::string::npos);
+    // The Content-Encoding header: lists undo last-applied-first, identity passes, unknown refuses.
+    CHECK(decode_content_encoding("gzip", from_hex(kVec_dynamic_gzip), 1 << 20, out, err) && out == dyn);
+    CHECK(decode_content_encoding("GZip", from_hex(kVec_dynamic_gzip), 1 << 20, out, err) && out == dyn);
+    CHECK(decode_content_encoding("x-gzip", from_hex(kVec_dynamic_gzip), 1 << 20, out, err) && out == dyn);
+    CHECK(decode_content_encoding("deflate", from_hex(kVec_dynamic_zlib), 1 << 20, out, err) && out == dyn);
+    CHECK(decode_content_encoding("deflate", from_hex(kVec_dynamic_raw), 1 << 20, out, err) && out == dyn);  // raw, as some servers send
+    CHECK(decode_content_encoding("identity", "plain", 1 << 20, out, err) && out == "plain");
+    CHECK(decode_content_encoding("", "plain", 1 << 20, out, err) && out == "plain");
+    CHECK(!decode_content_encoding("br", "x", 1 << 20, out, err) && err.find("br") != std::string::npos);
+    // deflate then gzip on top: the server applied deflate first, so gzip comes off first.
+    std::string twice;
+    {
+      std::string layered_err;
+      // gzip of the zlib bytes, built with the vectors: "stored block data" zlib, gzip-wrapped by hand.
+      const std::string inner = from_hex(kVec_stored_zlib);
+      std::string member = from_hex("1f8b08000000000000ff");
+      member.push_back(char(0x01));
+      member.push_back(char(inner.size() & 255)); member.push_back(char(inner.size() >> 8));
+      member.push_back(char(~inner.size() & 255)); member.push_back(char((~inner.size() >> 8) & 255));
+      member += inner;
+      const uint32_t crc = crc32_of(reinterpret_cast<const uint8_t *>(inner.data()), inner.size());
+      for (int i = 0; i < 4; ++i) member.push_back(char((crc >> (8 * i)) & 255));
+      for (int i = 0; i < 4; ++i) member.push_back(char((inner.size() >> (8 * i)) & 255));
+      CHECK(decode_content_encoding("deflate, gzip", member, 1 << 20, twice, layered_err) && twice == "stored block data");
+    }
+    CHECK(crc32_of(reinterpret_cast<const uint8_t *>("123456789"), 9) == 0xCBF43926u);
+    CHECK(adler32_of(reinterpret_cast<const uint8_t *>("Wikipedia"), 9) == 0x11E60398u);
+  }
+  // ---- S088: the vault service creates, unlocks, locks, auto-locks and keeps entries; a list never carries
+  // a password; a wrong passphrase reveals nothing; the file it writes opens again.
+  {
+    std::string disk;
+    bool have_disk = false;
+    uint64_t clock = 1000;
+    rt::VaultService::Seams seams;
+    seams.read = [&](std::string &blob) { if (!have_disk) return false; blob = disk; return true; };
+    seams.write = [&](const std::string &blob, std::string &) { disk = blob; have_disk = true; return true; };
+    seams.now_ms = [&] { return clock; };
+    rt::Error e;
+    {
+      rt::VaultService vault(seams);
+      CHECK(!vault.status().flag("exists") && vault.status().flag("locked"));
+      CHECK(!vault.unlock("whatever-pass", e) && e.code == "vault.missing");
+      CHECK(!vault.create("short", e) && e.code == "vault.passphrase");
+      CHECK(vault.create("correct horse", e) && have_disk);
+      CHECK(!vault.status().flag("locked") && vault.status().flag("exists"));
+      CHECK(!vault.create("another passphrase", e) && e.code == "vault.exists");
+      CHECK(vault.add("example.test", "me", "s3cret!", "note", e));
+      CHECK(!vault.add("example.test", "me", "other", "", e) && e.code == "vault.duplicate");
+      CHECK(!vault.add("bad.test", "me", "pa | ss", "", e) && e.code == "vault.entry");
+      CHECK(!vault.add("", "me", "pass", "", e) && e.code == "vault.entry");
+      Json entries;
+      CHECK(vault.list(entries, e) && entries.array.size() == 1 && entries.array[0].str("site") == "example.test" &&
+            entries.array[0].str("user") == "me" && entries.dump().find("s3cret") == std::string::npos);
+      std::string password;
+      CHECK(vault.reveal("example.test", password, e) && password == "s3cret!");
+      CHECK(!vault.reveal("nowhere.test", password, e) && e.code == "vault.missing-entry");
+      // Idle auto-lock: not yet, then due.
+      clock += 4 * 60000;
+      CHECK(!vault.auto_lock(5) && !vault.status().flag("locked"));
+      clock += 2 * 60000;
+      CHECK(vault.auto_lock(5) && vault.status().flag("locked"));
+      CHECK(!vault.list(entries, e) && e.code == "vault.locked");
+      CHECK(!vault.reveal("example.test", password, e) && e.code == "vault.locked");
+      CHECK(!vault.unlock("wrong passphrase", e) && e.code == "vault.passphrase" && vault.status().flag("locked"));
+      CHECK(vault.unlock("correct horse", e) && vault.status().num("count") == 1);
+      CHECK(vault.auto_lock(0) == false);  // 0 minutes means never
+    }
+    // A new service over the same file sees the same entry after the right passphrase.
+    {
+      rt::VaultService again(seams);
+      CHECK(again.status().flag("exists") && again.status().flag("locked"));
+      CHECK(again.unlock("correct horse", e));
+      std::string password;
+      CHECK(again.reveal("example.test", password, e) && password == "s3cret!");
+      CHECK(again.remove("example.test", e) && again.status().num("count") == 0);
+      CHECK(!again.remove("example.test", e) && e.code == "vault.missing-entry");
+    }
+    // Backup, restore, CSV import and changing the master password.
+    {
+      rt::VaultService box(seams);
+      CHECK(box.unlock("correct horse", e));
+      CHECK(box.add("a.test", "ann", "pw-a", "", e) && box.add("b.test", "bob", "pw-b", "n", e));
+      std::string blob;
+      CHECK(!box.backup("short", blob, e) && e.code == "vault.passphrase");
+      CHECK(box.backup("backup pass 1", blob, e) && !blob.empty() && blob.find("pw-a") == std::string::npos);
+      // A second vault restores it: only new sites are added, existing ones are skipped, never replaced.
+      std::string other_disk;
+      bool other_have = false;
+      rt::VaultService::Seams other_seams;
+      other_seams.read = [&](std::string &b) { if (!other_have) return false; b = other_disk; return true; };
+      other_seams.write = [&](const std::string &b, std::string &) { other_disk = b; other_have = true; return true; };
+      rt::VaultService other(other_seams);
+      int added = -1, skipped = -1;
+      CHECK(!other.restore(blob, "backup pass 1", added, skipped, e) && e.code == "vault.locked");
+      CHECK(other.create("another pass 1", e) && other.add("a.test", "someone", "keep-me", "", e));
+      CHECK(!other.restore(blob, "wrong password", added, skipped, e) && e.code == "vault.backup");
+      CHECK(!other.restore("not a backup", "backup pass 1", added, skipped, e) && e.code == "vault.backup");
+      CHECK(other.restore(blob, "backup pass 1", added, skipped, e) && added == 1 && skipped == 1);
+      std::string password;
+      CHECK(other.reveal("a.test", password, e) && password == "keep-me");
+      CHECK(other.reveal("b.test", password, e) && password == "pw-b");
+      // CSV import: header names, quotes, doubled quotes, commas and line breaks inside quotes, CRLF, BOM.
+      int imported = -1, passed = -1;
+      const std::string csv = "\xEF\xBB\xBFname,url,username,password,note\r\n"
+                              "Site C,https://c.test/,carl,\"p,w\"\"c\",\"line one\"\r\n"
+                              "dup,b.test,bob,again,\r\n"
+                              "nopass,https://d.test/,dan,,\r\n"
+                              "\"Site E\",https://e.test/,eve,pw-e,ok\r\n";
+      CHECK(other.import_csv(csv, imported, passed, e) && imported == 2 && passed == 2);
+      CHECK(other.reveal("https://c.test/", password, e) && password == "p,w\"c");
+      CHECK(other.reveal("https://e.test/", password, e) && password == "pw-e");
+      CHECK(!other.import_csv("a,b\n1,2\n", imported, passed, e) && e.code == "vault.csv");
+      CHECK(!other.import_csv("url,password\n\"open,pw\n", imported, passed, e) && e.code == "vault.csv");
+      CHECK(other.import_csv("url,username,password\nhttps://f.test/,fay,pw-f\n", imported, passed, e) && imported == 1);
+      // Changing the master password: the old one must match; afterwards only the new one opens the file.
+      CHECK(!other.rekey("not my pass", "new master pass", e) && e.code == "vault.passphrase");
+      CHECK(!other.rekey("another pass 1", "short", e) && e.code == "vault.passphrase");
+      CHECK(other.rekey("another pass 1", "new master pass", e));
+      other.lock();
+      CHECK(!other.unlock("another pass 1", e) && e.code == "vault.passphrase");
+      CHECK(other.unlock("new master pass", e) && other.status().num("count") == 5);
+      CHECK(other.reveal("a.test", password, e) && password == "keep-me");
+    }
+    const std::string one = rt::VaultService::generate(), two = rt::VaultService::generate();
+    CHECK(one.size() == 20 && one != two && one.find_first_of("lIO01 ") == std::string::npos);
+  }
+  // ---- S088: the settings service validates against the catalog, stores in a dedicated profile
+  // field or the extra-settings bag, and everything it stored survives a save and a reopen.
+  {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pv-settings-test";
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    Profile profile = Profile::open(dir.string(), false);
+    rt::SettingsService settings(profile);
+    rt::Error e;
+    CHECK(settings.set("restore", Json(false), e) && !profile.restore_tabs);
+    CHECK(settings.set("search", Json("brave"), e) && profile.search_engine == "brave");
+    CHECK(!settings.set("search", Json("nonsense"), e) && e.code == "setting.choice" &&
+          profile.search_engine == "brave");
+    CHECK(!settings.set("restore", Json("yes"), e) && e.code == "setting.type");
+    CHECK(settings.set("vaultLockMin", Json(15), e) && profile.vault_lock_minutes == 15);
+    CHECK(!settings.set("vaultLockMin", Json(7), e) && e.code == "setting.choice");
+    CHECK(settings.set("sleepTabsMin", Json(30), e) && profile.sleep_tabs_minutes == 30);
+    CHECK(!settings.set("sleepTabsMin", Json(-1), e) && e.code == "setting.range");
+    CHECK(!settings.set("panicUrl", Json("javascript:alert(1)"), e) && e.code == "setting.invalid");
+    CHECK(settings.set("panicUrl", Json("https://example.test/"), e));
+    CHECK(!settings.set("noSuchSetting", Json(true), e) && e.code == "setting.unknown");
+    CHECK(!settings.set("homepage", Json(std::string("a\nb")), e) && e.code == "setting.text");
+    // Dedicated fields the first version could not reach.
+    CHECK(settings.set("remember", Json(false), e) && !profile.remember_history);
+    CHECK(settings.set("cpuLimit", Json("low"), e) && profile.cpu_limit == 30);
+    CHECK(settings.set("spellUserWords", Json(std::string("psycho\n  vault \n\npsycho2")), e) &&
+          profile.user_words.size() == 3 && profile.user_words[1] == "vault");
+    CHECK(settings.set("blockCustomDomains", Json(std::string("ads.example\ntrack.example")), e) &&
+          profile.blocked_hosts.size() == 2);
+    CHECK(settings.set("blockAllowSites", Json(std::string("example.org")), e) &&
+          profile.block_allow_sites.size() == 1);
+    CHECK(!settings.set("spellUserWords", Json(std::string("bad\x01")), e) && e.code == "setting.lines");
+    // No dedicated field: the bag keeps the validated value, typed by its catalog row.
+    CHECK(settings.set("uiSounds", Json(true), e) && profile.extra_settings.flag("uiSounds"));
+    CHECK(settings.set("netLimit", Json(256), e) && profile.extra_settings.num("netLimit") == 256);
+    CHECK(!settings.set("netLimit", Json(3), e) && e.code == "setting.choice");
+    CHECK(settings.set("clearOnExit", Json("cache"), e) && profile.clear_on_exit &&
+          profile.extra_settings.str("clearOnExit") == "cache");
+    CHECK(settings.set("modCss", Json(std::string(":root{}\n")), e));
+    const Json snapshot = settings.snapshot();
+    CHECK(snapshot.find("values") && snapshot.at("values").str("search") == "brave" &&
+          !snapshot.at("values").flag("restore", true) && snapshot.at("values").find("uiSounds") &&
+          snapshot.at("values").str("cpuLimit") == "low" &&
+          snapshot.at("values").str("spellUserWords").find("vault") != std::string::npos &&
+          snapshot.at("unwired").object.empty());
+    // Structured settings: each key has its own shape and a bad one is refused whole.
+    {
+      Json containers = Json::make_array();
+      Json one = Json::make_object();
+      one.set("name", "Work");
+      one.set("color", "#38bdf8");
+      containers.array.push_back(one);
+      CHECK(settings.set("containers", containers, e) && profile.extra_settings.find("containers"));
+      one.set("color", "red");
+      Json bad = Json::make_array();
+      bad.array.push_back(one);
+      CHECK(!settings.set("containers", bad, e) && e.code == "setting.structure");
+      Json tiles = Json::make_array();
+      Json tile = Json::make_object();
+      tile.set("title", "Example");
+      tile.set("url", "https://example.test/");
+      tiles.array.push_back(tile);
+      CHECK(settings.set("speedDial", tiles, e) && profile.speed_dial.size() == 1 && profile.speed_dial[0].title == "Example");
+      tile.set("url", "javascript:alert(1)");
+      Json bad_tiles = Json::make_array();
+      bad_tiles.array.push_back(tile);
+      CHECK(!settings.set("speedDial", bad_tiles, e) && profile.speed_dial.size() == 1);
+      Json rules = Json::make_object();
+      Json rule = Json::make_object();
+      rule.set("camera", "deny");
+      rules.set("https://example.test", rule);
+      CHECK(settings.set("sitePermissions", rules, e));
+      rule.set("camera", "maybe");
+      Json bad_rules = Json::make_object();
+      bad_rules.set("https://example.test", rule);
+      CHECK(!settings.set("sitePermissions", bad_rules, e) && e.code == "setting.structure");
+      CHECK(!settings.set("containers", Json("not a list"), e));
+      const Json values = settings.snapshot().at("values");
+      CHECK(values.at("services").array.size() == 9 && values.at("containers").array.size() == 1 &&
+            values.at("speedDial").array.size() == 1 && values.at("sitePermissions").find("https://example.test"));
+    }
+    // Search shortcuts: a well-formed list is kept and used; a list with a bad line is refused whole.
+    CHECK(settings.set("customSearchEngines",
+                       Json(std::string("gh | GitHub | https://github.com/search?q=%s\nwiki | Wikipedia | https://en.wikipedia.org/w/index.php?search=%s")), e));
+    CHECK(profile.search_shortcut_url("gh rust lang") == "https://github.com/search?q=rust+lang" ||
+          profile.search_shortcut_url("gh rust lang") == "https://github.com/search?q=rust%20lang");
+    CHECK(profile.search_shortcut_url("GH x").find("github.com") != std::string::npos);
+    CHECK(profile.search_shortcut_url("nope x").empty() && profile.search_shortcut_url("gh").empty() &&
+          profile.search_shortcut_url("gh   ").empty());
+    CHECK(!settings.set("customSearchEngines", Json(std::string("ok | Ok | https://ok.test/?q=%s\nbroken line")), e) &&
+          e.code == "setting.invalid" && e.message.find("line 2") != std::string::npos &&
+          profile.search_shortcut_url("gh x").find("github.com") != std::string::npos);
+    CHECK(!settings.set("customSearchEngines", Json(std::string("x | X | http://plain.test/?q=%s")), e));
+    CHECK(!settings.set("customSearchEngines", Json(std::string("x | X | https://nohole.test/")), e));
+    // It all persists: save, reopen, and the snapshot reads the same.
+    CHECK(profile.save());
+    Profile reopened = Profile::open(dir.string(), false);
+    rt::SettingsService again(reopened);
+    const Json again_values = again.snapshot().at("values");
+    CHECK(again_values.str("search") == "brave" && !again_values.flag("remember", true) &&
+          again_values.flag("uiSounds") && again_values.num("netLimit") == 256 &&
+          again_values.str("clearOnExit") == "cache" && again_values.str("cpuLimit") == "low");
+    // Every catalogued key accepts a value of its own kind (nothing is refused as unconnected).
+    for (const rt::SettingSpec &spec : rt::SettingsService::catalog()) {
+      Json probe;
+      switch (spec.kind) {
+      case rt::SettingKind::Bool: probe = Json(true); break;
+      case rt::SettingKind::Number: probe = Json(1); break;
+      case rt::SettingKind::Choice: probe = Json(spec.choices.front()); break;
+      case rt::SettingKind::Json:
+        probe = std::string(spec.key) == "sitePermissions" ? Json::make_object() : Json::make_array();
+        break;
+      default: probe = Json("https://example.test/"); break;
+      }
+      rt::Error each;
+      bool ok = again.set(spec.key, probe, each);
+      if (!ok && each.code != "setting.invalid") CHECK(ok);  // only a profile refusing a value may say no
+    }
+    // Remember history off: a visit is not recorded.
+    reopened.remember_history = false;
+    reopened.visit("Example", "https://example.test/page");
+    CHECK(reopened.history.empty());
+    reopened.remember_history = true;
+    reopened.visit("Example", "https://example.test/page");
+    CHECK(reopened.history.size() == 1);
+    CHECK(rt::Schemas::stock().validate("settings:set",
+          [] { Json j = Json::make_object(); j.set("key", Json("restore")); j.set("value", Json("true")); return j; }(), e));
+    std::filesystem::remove_all(dir, ignored);
   }
   // ---- My new settings survive a profile round trip ----------------------
   {

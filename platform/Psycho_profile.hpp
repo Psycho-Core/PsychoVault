@@ -41,6 +41,12 @@ public:
   bool ask_save_location = false, download_notify = true;
   // Privacy and security
   bool block_ads = true, block_third_party_cookies = true, send_dnt = true;
+  // Whether visits are written to history at all (Settings > Privacy > Remember history).
+  bool remember_history = true;
+  // Settings that have a control but no dedicated field yet, keyed by control id and validated by the
+  // settings catalog before they get here. They persist with the profile; what acts on each is
+  // tracked in the plan.
+  Json extra_settings = Json::make_object();
   bool strip_referrer = false, clear_on_exit = false;
   // My HTTPS policy: upgrade everything, and the hosts that told me to keep using
   // HTTPS, persisted so a restart cannot be talked back down to plain HTTP.
@@ -88,6 +94,10 @@ public:
   bool remove_bookmark(const std::string &url);
   void clear_history();
   std::string search_template() const;
+  // One line of Settings > Search shortcuts is "shortcut | name | https://...%s"; true when it is well formed.
+  static bool parse_search_shortcut(const std::string &line, std::string &shortcut, std::string &name, std::string &url);
+  // "gh some words" with a gh shortcut becomes that engine's address for the words; empty when none matches.
+  std::string search_shortcut_url(const std::string &input) const;
   bool set_search_engine(const std::string &engine);
   bool set_home_page(const std::string &url);
   bool set_custom_search(const std::string &template_url);

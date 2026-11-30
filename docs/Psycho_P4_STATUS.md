@@ -1,0 +1,36 @@
+# P4 - Network service: status
+
+Started 2026-11-29. This file records, per step, what exists, what evidence backs it, and what is open. A
+step is not "done" here unless a test says so; Windows-only behaviour is marked as such.
+
+## What existed before P4 began (audited, not new)
+
+HTTP/1.1 over a socket with chunked transfer, `Content-Length` checks and keep-alive framing
+(`platform/Psycho_transport.cpp`), a SOCKS5 and HTTP CONNECT tunnel with a fail-closed rule, Schannel TLS
+(`platform/Psycho_tls.cpp`, Windows only), WinHTTP for the direct path (`platform/Psycho_network.cpp`),
+HSTS recording (`engine/Psycho_security.cpp`), a cookie jar (`engine/Psycho_cookies.cpp`), five-hop redirects
+in the tunnel path. Everything the direct path fetches asked for `Accept-Encoding: identity`.
+
+## Steps
+
+| Step | Status | Evidence | Open |
+|---|---|---|---|
+| S100 DNS | **started: the policy module, not yet in the request path** | `platform/Psycho_dns.*`, 34 checks with a fake system resolver: IPv4/IPv6 literal parsing and canonical text (compression, embedded IPv4, every malformed form I could think of), host-name validation, hosts-file parsing, literal and hosts answers that never reach the system resolver, TTL cache, negative cache, timeouts not cached, family alternation and preferences, a cache bound, and `dns.remote` for proxied names | nothing calls it yet: the tunnel path resolves only the proxy, through `getaddrinfo` in `Socket::connect_to`, and the direct path is WinHTTP, which resolves for itself. It becomes live when S101 builds my own direct client. The real hosts file is not read yet; no Windows test of the system seam |
+| S101 HTTP/1.1 | existing code, unaudited | Linux tests for fixed, chunked, until-close and broken framing | request builder review, keep-alive pool, per-request timeouts, cancellation |
+| S102 decoding | **started: gzip, deflate, zlib** | `engine/Psycho_encoding.*`, 31 checks with vectors made by Python's zlib (stored, fixed, dynamic, multi-member, empty, damaged, truncated at six points, a 229-byte 200 KB bomb); four checks through the real tunnel transport | brotli; charset detection; the direct (WinHTTP) path still sends `identity` |
+| S103-S113 | not started | | |
+
+## Decisions
+
+- The tunnel path now asks for `gzip, deflate` and undoes the encoding itself, against the same size limit
+  as any body. A body it cannot undo (including `br`, which it does not offer) fails the request with the
+  encoding named. Nothing is passed through still compressed.
+- The WinHTTP path keeps `identity` until its decompression has a Windows test; the decoder is shared and
+  tested, but I will not change a path I cannot run here without a run that proves it.
+
+## Blocked item
+
+**Brotli (S102).** My decoder needs the RFC 7932 static dictionary (122,784 bytes) and real encoded vectors.
+Neither can be written from memory, and the only sources in reach are a package (`pip install brotli`, which
+was refused by this session's permission check) or the RFC text. I did not try another way around that.
+Until it is decided, the transport does not offer `br`, so no server will send it.

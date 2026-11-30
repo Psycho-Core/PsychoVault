@@ -103,6 +103,36 @@ jobs:
             Write-Host "::error title=P2 responsive image contract::$detail"
             exit $code
           }
+      - name: Verify default control painting contract
+        shell: pwsh
+        run: |
+          python tests/Psycho_p2_controls_contract_tests.py --engine build/pv-engine.exe 2>&1 | Tee-Object build/p2-controls.txt
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $detail = (Get-Content build/p2-controls.txt -Raw) -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A'
+            Write-Host "::error title=P2 controls contract::$detail"
+            exit $code
+          }
+      - name: Verify layout geometry contract
+        shell: pwsh
+        run: |
+          python tests/Psycho_p2_layout_contract_tests.py --engine build/pv-engine.exe 2>&1 | Tee-Object build/p2-layout.txt
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $detail = (Get-Content build/p2-layout.txt -Raw) -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A'
+            Write-Host "::error title=P2 layout contract::$detail"
+            exit $code
+          }
+      - name: Verify gradient paint contract
+        shell: pwsh
+        run: |
+          python tests/Psycho_p2_paint_contract_tests.py --engine build/pv-engine.exe 2>&1 | Tee-Object build/p2-paint.txt
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $detail = (Get-Content build/p2-paint.txt -Raw) -replace '%', '%25' -replace "`r", '%0D' -replace "`n", '%0A'
+            Write-Host "::error title=P2 paint contract::$detail"
+            exit $code
+          }
       - name: Verify focus interaction contract
         shell: pwsh
         run: |
@@ -155,6 +185,141 @@ jobs:
           } finally {
             Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
           }
+      - name: Capture my engine-rendered pages
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/captures | Out-Null
+          $hashes = @{}
+          foreach ($page in 'version', 'nettest', 'newtab', 'settings') {
+            $out = Join-Path $env:GITHUB_WORKSPACE "build/captures/page-$page.png"
+            Remove-Item -Force $out -ErrorAction SilentlyContinue
+            # The browser is a GUI-subsystem program, so PowerShell would not wait
+            # for it; start it explicitly and wait for its real exit code.
+            $p = Start-Process -FilePath '.\build\PsychoVault.exe' -ArgumentList @('--smoke', '--url', "psychovault://$page", '--capture', $out, '--profile', 'build/test-profile') -PassThru
+            if (-not $p.WaitForExit(90000)) { try { $p.Kill($true) } catch {}; throw "psychovault://$page did not finish" }
+            if ($p.ExitCode -ne 0) { throw "psychovault://$page exited $($p.ExitCode)" }
+            if (-not (Test-Path $out) -or (Get-Item $out).Length -lt 2000) { throw "no usable capture for psychovault://$page" }
+            $hashes[$page] = (Get-FileHash $out).Hash
+            Write-Host "psychovault://$page captured, $((Get-Item $out).Length) bytes, $($hashes[$page])"
+          }
+          # Different pages must not produce the same pixels; identical captures mean a
+          # blank or stuck window, not rendered pages.
+          if (($hashes.Values | Select-Object -Unique).Count -ne $hashes.Count) { throw 'two of the page captures are identical' }
+      - name: Verify the generated settings page and new-tab markup
+        shell: pwsh
+        run: |
+          python tests/Psycho_ui_settings_tests.py 2>&1 | Tee-Object build/ui-settings.txt
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=UI markup tests::see build/ui-settings.txt"; exit $LASTEXITCODE }
+      - name: Check the settings page wiring and the settings catalog (S088)
+        shell: pwsh
+        run: |
+          python tools/Psycho_gen_settings_catalog.py --check
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Settings catalog::out of date"; exit $LASTEXITCODE }
+          python tests/Psycho_ui_settings_wiring_tests.py --engine build/pv-engine.exe 2>&1 | Tee-Object build/ui-settings-wiring.txt
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Settings wiring tests::see build/ui-settings-wiring.txt"; exit $LASTEXITCODE }
+          python tests/Psycho_ui_newtab_tests.py --engine build/pv-engine.exe 2>&1 | Tee-Object build/ui-newtab.txt
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=New-tab tests::see build/ui-newtab.txt"; exit $LASTEXITCODE }
+      - name: Check the browser frame page's behaviour (S081)
+        shell: pwsh
+        run: |
+          python tests/Psycho_ui_chrome_tests.py --engine build/pv-engine.exe 2>&1 | Tee-Object build/ui-chrome.txt
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Frame page tests::see build/ui-chrome.txt"; exit $LASTEXITCODE }
+      - name: Check my pages across window sizes and display scales (S090)
+        shell: pwsh
+        run: |
+          python tests/Psycho_ui_responsive_tests.py --engine build/pv-engine.exe 2>&1 | Tee-Object build/ui-responsive.txt
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Responsive page tests::see build/ui-responsive.txt"; exit $LASTEXITCODE }
+      - name: Measure my pages against the legacy captures (report only)
+        shell: pwsh
+        run: |
+          # Real glyphs are drawn here, unlike a headless Linux render, so these numbers include text.
+          # The limit is the full image so the harness reports a count instead of failing the step.
+          $common = @('--engine', 'build/pv-engine.exe', '--max-changed-pixels', '99999999',
+                      '--resource', 'psychovault://newtab/tokens.css=ui/tokens.css',
+                      '--resource', 'psychovault://newtab/components.css=ui/components.css',
+                      '--resource', 'psychovault://newtab/app.js=ui/app.js',
+                      '--resource', 'psychovault://settings/tokens.css=ui/tokens.css',
+                      '--resource', 'psychovault://settings/components.css=ui/components.css',
+                      '--resource', 'psychovault://settings/settings.js=ui/settings.js')
+          python tools/Psycho_reference_diff.py --reference 03-new-tab-page.png --input ui/index.html --url psychovault://newtab/ --outdir build/ref-diff-newtab @common 2>&1 | Tee-Object build/ref-diff-newtab.txt
+          python tools/Psycho_reference_diff.py --reference 04-settings-general.png --input ui/settings.html --url psychovault://settings/ --outdir build/ref-diff-settings @common 2>&1 | Tee-Object build/ref-diff-settings.txt
+          foreach ($name in 'newtab', 'settings') {
+            $report = Get-Content "build/ref-diff-$name/report.json" -Raw | ConvertFrom-Json
+            Write-Host "legacy-diff $name : $($report | ConvertTo-Json -Compress -Depth 3)"
+          }
+      - name: Measure the other settings categories and the browser frame against the legacy captures (report only)
+        shell: pwsh
+        run: |
+          $common = @('--engine', 'build/pv-engine.exe', '--max-changed-pixels', '99999999',
+                      '--resource', 'psychovault://settings/tokens.css=ui/tokens.css',
+                      '--resource', 'psychovault://settings/components.css=ui/components.css',
+                      '--resource', 'psychovault://settings/settings.js=ui/settings.js')
+          $categories = @('general','privacy','downloads','extensions','performance','appearance','spelling','passwords','accessibility','about')
+          $references = @('04-settings-general.png','05-settings-privacy.png','06-settings-downloads.png','07-settings-extensions.png','08-settings-performance.png','09-settings-appearance.png','10-settings-spelling.png','11-settings-passwords.png','12-settings-accessibility.png','13-settings-about.png')
+          for ($i = 0; $i -lt $categories.Count; $i++) {
+            $name = $categories[$i]
+            python tools/Psycho_reference_diff.py --reference $references[$i] --input ui/settings.html --url "psychovault://settings/#$name" --outdir "build/ref-diff-cat-$name" @common | Out-Null
+            $report = Get-Content "build/ref-diff-cat-$name/report.json" -Raw | ConvertFrom-Json
+            Write-Host "legacy-diff category $name : $($report.changed_pixels) of $($report.total_pixels) pixels differ"
+          }
+          python tools/Psycho_reference_diff.py --reference 02-browser-chrome.png --input ui/chrome.html --url psychovault://chrome/ --outdir build/ref-diff-chrome --engine build/pv-engine.exe --max-changed-pixels 99999999 --resource psychovault://chrome/tokens.css=ui/tokens.css --resource psychovault://chrome/components.css=ui/components.css --resource psychovault://chrome/chrome.css=ui/chrome.css --resource psychovault://chrome/chrome.js=ui/chrome.js | Out-Null
+          $chrome = Get-Content build/ref-diff-chrome/report.json -Raw | ConvertFrom-Json
+          Write-Host "legacy-diff chrome : $($chrome.changed_pixels) of $($chrome.total_pixels) pixels differ"
+      - name: Exercise my tab and history models in the running shell
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/captures | Out-Null
+          $out = Join-Path $env:GITHUB_WORKSPACE 'build/captures/tabs-smoke.png'
+          $report = "$out.tabs.json"
+          Remove-Item -Force $report -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath '.\build\PsychoVault.exe' -ArgumentList @('--smoke', '--smoke-tabs', '--capture', $out, '--profile', 'build/tabs-profile') -PassThru
+          if (-not $p.WaitForExit(90000)) { try { $p.Kill($true) } catch {}; throw 'the tab model smoke did not finish' }
+          if (Test-Path $report) { Write-Host (Get-Content $report -Raw) }
+          if ($p.ExitCode -ne 0) { throw "the tab model smoke exited $($p.ExitCode)" }
+          if (-not (Test-Path $report)) { throw 'the tab model smoke wrote no report' }
+          if ((Get-Content $report -Raw | ConvertFrom-Json).result -ne 'passed') { throw 'the tab model smoke did not pass' }
+      - name: Drive the engine-rendered browser frame with real pointer input (S081)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/captures | Out-Null
+          $out = Join-Path $env:GITHUB_WORKSPACE 'build/captures/chrome-smoke.png'
+          $report = "$out.chrome.json"
+          Remove-Item -Force $report -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath '.\build\PsychoVault.exe' -ArgumentList @('--smoke', '--smoke-chrome', '--capture', $out, '--profile', 'build/chrome-profile') -PassThru
+          if (-not $p.WaitForExit(90000)) { try { $p.Kill($true) } catch {}; if (Test-Path $report) { Write-Host (Get-Content $report -Raw) } else { Write-Host 'no report was written before the hang' }; if (Test-Path "$out.watchdog.json") { Write-Host (Get-Content "$out.watchdog.json" -Raw) }; throw 'the chrome smoke did not finish' }
+          if (Test-Path $report) { Write-Host (Get-Content $report -Raw) }
+          if (Test-Path "$out.watchdog.json") { Write-Host (Get-Content "$out.watchdog.json" -Raw) }; if ($p.ExitCode -ne 0) { throw "the chrome smoke exited $($p.ExitCode)" }
+          if (-not (Test-Path $report)) { throw 'the chrome smoke wrote no report' }
+          if ((Get-Content $report -Raw | ConvertFrom-Json).result -ne 'passed') { throw 'the chrome smoke did not pass' }
+      - name: Press a real settings switch and check the saved profile (S088)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/captures | Out-Null
+          $out = Join-Path $env:GITHUB_WORKSPACE 'build/captures/settings-smoke.png'
+          $report = "$out.settings.json"
+          Remove-Item -Force $report -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath '.\build\PsychoVault.exe' -ArgumentList @('--smoke', '--smoke-settings', '--capture', $out, '--profile', 'build/settings-profile', 'psychovault://settings') -PassThru
+          if (-not $p.WaitForExit(90000)) { try { $p.Kill($true) } catch {}; if (Test-Path $report) { Write-Host (Get-Content $report -Raw) } else { Write-Host 'no report was written before the hang' }; if (Test-Path "$out.watchdog.json") { Write-Host (Get-Content "$out.watchdog.json" -Raw) }; throw 'the settings smoke did not finish' }
+          if (Test-Path $report) { Write-Host (Get-Content $report -Raw) }
+          if (Test-Path "$out.watchdog.json") { Write-Host (Get-Content "$out.watchdog.json" -Raw) }; if ($p.ExitCode -ne 0) { throw "the settings smoke exited $($p.ExitCode)" }
+          if (-not (Test-Path $report)) { throw 'the settings smoke wrote no report' }
+          if ((Get-Content $report -Raw | ConvertFrom-Json).result -ne 'passed') { throw 'the settings smoke did not pass' }
+      - name: Exercise my broker services and renderer crash recovery in the running shell
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/captures | Out-Null
+          $out = Join-Path $env:GITHUB_WORKSPACE 'build/captures/services-smoke.png'
+          $report = "$out.services.json"
+          $profile = Join-Path $env:GITHUB_WORKSPACE 'build/services-profile'
+          Remove-Item -Recurse -Force $profile -ErrorAction SilentlyContinue
+          Remove-Item -Force $report -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath '.\build\PsychoVault.exe' -ArgumentList @('--smoke', '--smoke-services', '--capture', $out, '--profile', $profile) -PassThru
+          if (-not $p.WaitForExit(150000)) { try { $p.Kill($true) } catch {}; throw 'the services smoke did not finish' }
+          if (Test-Path $report) { Write-Host (Get-Content $report -Raw) }
+          if (Test-Path "$profile/logs") { Get-ChildItem "$profile/logs" | ForEach-Object { Write-Host "log $($_.Name) $($_.Length) bytes" } }
+          if ($p.ExitCode -ne 0) { throw "the services smoke exited $($p.ExitCode)" }
+          if (-not (Test-Path $report)) { throw 'the services smoke wrote no report' }
+          if ((Get-Content $report -Raw | ConvertFrom-Json).result -ne 'passed') { throw 'the services smoke did not pass' }
       - name: Exercise my app address bridge to a fetched page in one running app
         id: s045_flow
         shell: pwsh

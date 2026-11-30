@@ -1,8 +1,19 @@
+#include <set>
 #include "Psycho_page.hpp"
 #include <chrono>
 #include <sstream>
 #include <thread>
 namespace pv {
+// Names of the on<event> handler properties an element accepts.
+static bool is_handler_property(const std::string &name) {
+  static const std::set<std::string> known = {
+      "onclick", "ondblclick", "onchange", "oninput", "onkeydown", "onkeyup", "onkeypress", "onsubmit", "onfocus",
+      "onblur", "onmouseover", "onmouseout", "onmouseenter", "onmouseleave", "onmousedown", "onmouseup",
+      "oncontextmenu", "onpointerdown", "onpointerup", "onpointermove", "onscroll", "onwheel", "onload", "onerror",
+      "oninvalid", "onreset", "onselect", "ontoggle"};
+  return known.count(name) != 0;
+}
+
 static constexpr int kDocument = -1, kLocation = -3, kStorageLocal = -5, kStorageSession = -6,
                      kHistory = -7, kStyleBase = 1000000, kClassBase = 2000000,
                      kCanvasBase = 3000000, kGradientBase = 4000000,
@@ -670,6 +681,9 @@ public:
         return node(d.element("html"));
       if (name == "body")
         return node(d.body);
+      // The focused element, or the body when nothing has focus (what a page reads to trap Tab).
+      if (name == "activeElement")
+        return node(page.focused_ >= 0 && page.focused_ < int(d.nodes.size()) ? page.focused_ : d.body);
       if (name == "head")
         return node(d.head);
       if (name == "title")
@@ -815,6 +829,10 @@ public:
           auto c = a[0].to_string();
           bool has = page.doc.nodes[n].has_class(c);
           auto classes = split(page.doc.nodes[n].attribute("class"), ' ');
+          // toggle(name, force): force true adds, false removes, and the result says whether it is present.
+          const bool want = a.size() > 1 ? a[1].truthy() : !has;
+          if (want == has)
+            return js::Value(has);
           if (has)
             std::erase(classes, c);
           else
@@ -827,7 +845,7 @@ public:
           }
           page.doc.nodes[n].set_attribute("class", out);
           page.dirty_ = true;
-          return js::Value(!has);
+          return js::Value(want);
         });
       return js::Value();
     }
@@ -958,6 +976,22 @@ public:
       return js::Value(n.attribute("id"));
     if (name == "className")
       return js::Value(n.attribute("class"));
+    // el.onclick and the other on<event> handler properties read back what was assigned.
+    if (n.type == Node::Type::Element && is_handler_property(name)) {
+      const auto found = page.handler_props_.find({id, name.substr(2)});
+      return found == page.handler_props_.end() ? js::Value::null() : found->second;
+    }
+    // IDL attributes that reflect a content attribute: booleans by presence, strings by value.
+    if (n.type == Node::Type::Element) {
+      static const std::map<std::string, std::string> booleans = {
+          {"hidden", "hidden"}, {"disabled", "disabled"}, {"required", "required"}, {"readOnly", "readonly"},
+          {"multiple", "multiple"}, {"open", "open"}, {"selected", "selected"}, {"autofocus", "autofocus"}};
+      static const std::map<std::string, std::string> strings = {
+          {"title", "title"}, {"placeholder", "placeholder"}, {"name", "name"}, {"alt", "alt"},
+          {"rel", "rel"}, {"target", "target"}, {"lang", "lang"}, {"role", "role"}, {"htmlFor", "for"}};
+      if (auto flag = booleans.find(name); flag != booleans.end()) return js::Value(has_attr(n, flag->second));
+      if (auto text = strings.find(name); text != strings.end()) return js::Value(n.attribute(text->second));
+    }
     if (name == "textContent" || name == "innerText")
       return js::Value(d.text_content(id));
     if (name == "innerHTML")
@@ -1022,6 +1056,22 @@ public:
       });
     if (name == "checked")
       return js::Value(has_attr(n, "checked"));
+    // HTMLInputElement.type / HTMLButtonElement.type reflect the attribute with its defaults.
+    if (name == "type" && n.type == Node::Type::Element) {
+      if (n.name == "input") {
+        const std::string value = lower(n.attribute("type", "text"));
+        static const std::set<std::string> known = {"text", "password", "checkbox", "radio", "button", "submit",
+                                                    "reset", "hidden", "number", "range", "email", "url",
+                                                    "search", "tel", "date", "time", "color", "file"};
+        return js::Value(known.count(value) ? value : std::string("text"));
+      }
+      if (n.name == "button") {
+        const std::string value = lower(n.attribute("type", "submit"));
+        return js::Value(value == "reset" || value == "button" ? value : std::string("submit"));
+      }
+      if (n.name == "select") return js::Value(std::string("select-one"));
+      if (n.name == "textarea") return js::Value(std::string("textarea"));
+    }
     if (n.name == "form" && name == "checkValidity")
       return r.make_native([this, id](js::Values &) {
         bool valid = true;
@@ -1167,6 +1217,35 @@ public:
       return list(n.children);
     if (name == "firstElementChild")
       return n.children.empty() ? js::Value::null() : node(n.children.front());
+    // Tree walking: firstChild/lastChild/siblings over every child node, the *Element* forms over
+    // elements only. A node with no such relative gives null.
+    if (name == "firstChild")
+      return n.children.empty() ? js::Value::null() : node(n.children.front());
+    if (name == "lastChild")
+      return n.children.empty() ? js::Value::null() : node(n.children.back());
+    if (name == "lastElementChild" || name == "childElementCount") {
+      int count = 0, last = -1;
+      for (int child : n.children)
+        if (page.doc.nodes[child].type == Node::Type::Element) { ++count; last = child; }
+      if (name == "childElementCount") return js::Value(count);
+      return last < 0 ? js::Value::null() : node(last);
+    }
+    if (name == "nextSibling" || name == "previousSibling" || name == "nextElementSibling" ||
+        name == "previousElementSibling") {
+      if (n.parent < 0) return js::Value::null();
+      const auto &siblings = page.doc.nodes[n.parent].children;
+      const auto self = std::find(siblings.begin(), siblings.end(), id);
+      if (self == siblings.end()) return js::Value::null();
+      const bool forward = name == "nextSibling" || name == "nextElementSibling";
+      const bool elements_only = name == "nextElementSibling" || name == "previousElementSibling";
+      for (auto it = forward ? self + 1 : self; ;) {
+        if (forward) { if (it == siblings.end()) break; }
+        else { if (it == siblings.begin()) break; --it; }
+        if (!elements_only || page.doc.nodes[*it].type == Node::Type::Element) return node(*it);
+        if (forward) ++it;
+      }
+      return js::Value::null();
+    }
     if (name == "attributes")
       return js::Value();
     if (name == "getAttribute")
@@ -1208,11 +1287,111 @@ public:
         page.dirty_ = true;
         return a.empty() ? js::Value() : a[0];
       });
+    // Tree mutation beyond appendChild. Arguments may be nodes or strings (a string becomes a text node).
+    if (name == "insertBefore" || name == "prepend" || name == "before" || name == "after" ||
+        name == "replaceChildren" || name == "cloneNode" || name == "insertAdjacentHTML") {
+      return r.make_native([this, id, name](js::Values &a) -> js::Value {
+        auto &doc = page.doc;
+        auto to_node = [&](const js::Value &v) -> int {
+          if (v.type == js::Value::Type::Object && v.object && v.object->kind == js::Object::Kind::Host)
+            return v.object->host;
+          return doc.create(Node::Type::Text, "#text", v.to_string());
+        };
+        if (name == "cloneNode") {
+          const int copy = doc.clone_node(id, !a.empty() && a[0].truthy());
+          return copy < 0 ? js::Value::null() : node(copy);
+        }
+        if (name == "insertBefore") {
+          if (a.empty()) return js::Value();
+          const int child = to_node(a[0]);
+          int ref = -1;
+          if (a.size() > 1 && a[1].type == js::Value::Type::Object && a[1].object &&
+              a[1].object->kind == js::Object::Kind::Host)
+            ref = a[1].object->host;
+          doc.insert_before(id, child, ref);
+          page.dirty_ = true;
+          return a[0];
+        }
+        if (name == "prepend") {
+          const int first = doc.nodes[id].children.empty() ? -1 : doc.nodes[id].children.front();
+          for (const js::Value &v : a) doc.insert_before(id, to_node(v), first);
+          page.dirty_ = true;
+          return js::Value();
+        }
+        if (name == "before" || name == "after") {
+          const int parent = doc.nodes[id].parent;
+          if (parent < 0) return js::Value();
+          int ref = id;
+          if (name == "after") {
+            const auto &siblings = doc.nodes[parent].children;
+            const auto self = std::find(siblings.begin(), siblings.end(), id);
+            ref = self == siblings.end() || self + 1 == siblings.end() ? -1 : *(self + 1);
+          }
+          for (const js::Value &v : a) doc.insert_before(parent, to_node(v), ref);
+          page.dirty_ = true;
+          return js::Value();
+        }
+        if (name == "replaceChildren") {
+          const std::vector<int> old = doc.nodes[id].children;
+          for (int child : old) doc.remove(child);
+          for (const js::Value &v : a) doc.append(id, to_node(v));
+          page.dirty_ = true;
+          return js::Value();
+        }
+        // insertAdjacentHTML(position, html)
+        if (a.size() < 2) return js::Value();
+        const std::string where = lower(a[0].to_string());
+        const int holder = doc.create(Node::Type::Element, "div");
+        doc.parse_fragment(holder, a[1].to_string());
+        const std::vector<int> made = doc.nodes[holder].children;
+        const int parent = doc.nodes[id].parent;
+        int ref = -1, target = id;
+        if (where == "beforebegin" || where == "afterend") {
+          if (parent < 0) return js::Value();
+          target = parent;
+          if (where == "beforebegin") ref = id;
+          else {
+            const auto &siblings = doc.nodes[parent].children;
+            const auto self = std::find(siblings.begin(), siblings.end(), id);
+            ref = self == siblings.end() || self + 1 == siblings.end() ? -1 : *(self + 1);
+          }
+        } else if (where == "afterbegin") {
+          ref = doc.nodes[id].children.empty() ? -1 : doc.nodes[id].children.front();
+        }
+        for (int child : made) doc.insert_before(target, child, ref);
+        page.dirty_ = true;
+        return js::Value();
+      });
+    }
+    if (name == "options" && n.type == Node::Type::Element && (n.name == "select" || n.name == "datalist")) {
+      std::vector<int> options;
+      for (int child : n.children) {
+        if (d.nodes[child].name == "option") options.push_back(child);
+        else if (d.nodes[child].name == "optgroup")
+          for (int grandchild : d.nodes[child].children)
+            if (d.nodes[grandchild].name == "option") options.push_back(grandchild);
+      }
+      return list(options);
+    }
     if (name == "remove")
       return r.make_native([this, id](js::Values &) {
         page.doc.remove(id);
         page.dirty_ = true;
         return js::Value();
+      });
+    // parent.removeChild(child): only a real child of this node; anything else is the DOM's
+    // NotFoundError rather than a silent detach of an unrelated node.
+    if (name == "removeChild")
+      return r.make_native([this, id](js::Values &a) {
+        if (a.empty() || a[0].type != js::Value::Type::Object || !a[0].object ||
+            a[0].object->kind != js::Object::Kind::Host)
+          throw js::JsError{js::Value("TypeError: removeChild needs a node")};
+        const int child = a[0].object->host;
+        if (child < 0 || child >= int(page.doc.nodes.size()) || page.doc.nodes[child].parent != id)
+          throw js::JsError{js::Value("NotFoundError: the node is not a child of this node")};
+        page.doc.remove(child);
+        page.dirty_ = true;
+        return a[0];
       });
     if ((name == "matches" || name == "closest") && n.type == Node::Type::Element)
       return r.make_native([this, id, name](js::Values &a) {
@@ -1542,6 +1721,40 @@ public:
       page.dirty_ = true;
       return true;
     }
+    if (n.type == Node::Type::Element && is_handler_property(name)) {
+      // The handler property is one listener per event type: assigning replaces the previous one.
+      const std::string type = name.substr(2);
+      const auto key = std::make_pair(id, type);
+      if (auto old = page.handler_props_.find(key); old != page.handler_props_.end()) {
+        page.remove_listener(id, type, old->second, false);
+        page.handler_props_.erase(old);
+      }
+      if (value.type == js::Value::Type::Object && value.object &&
+          (value.object->function || value.object->native)) {
+        page.handler_props_[key] = value;
+        page.add_listener(id, type, value, false, false);
+      }
+      return true;
+    }
+    if (n.type == Node::Type::Element) {
+      static const std::map<std::string, std::string> booleans = {
+          {"hidden", "hidden"}, {"disabled", "disabled"}, {"required", "required"}, {"readOnly", "readonly"},
+          {"multiple", "multiple"}, {"open", "open"}, {"autofocus", "autofocus"}};
+      static const std::map<std::string, std::string> strings = {
+          {"title", "title"}, {"placeholder", "placeholder"}, {"name", "name"}, {"alt", "alt"},
+          {"rel", "rel"}, {"target", "target"}, {"lang", "lang"}, {"role", "role"}, {"htmlFor", "for"}};
+      if (auto flag = booleans.find(name); flag != booleans.end()) {
+        if (value.truthy()) n.set_attribute(flag->second, "");
+        else std::erase_if(n.attributes, [&](auto &attribute) { return attribute.first == flag->second; });
+        page.dirty_ = true;
+        return true;
+      }
+      if (auto text = strings.find(name); text != strings.end()) {
+        n.set_attribute(text->second, value.to_string());
+        page.dirty_ = true;
+        return true;
+      }
+    }
     if (name == "id") {
       n.set_attribute("id", value.to_string());
       page.dirty_ = true;
@@ -1660,6 +1873,27 @@ public:
     return out + "</" + n.name + ">";
   }
 };
+// Markup for an inline <svg> and its subtree, with the namespace the SVG parser expects.
+static std::string serialize_svg_markup(const Document &d, int id) {
+  const Node &n = d.nodes[id];
+  if (n.type == Node::Type::Text) return html_escape(n.text);
+  if (n.type != Node::Type::Element) return "";
+  std::string out = "<" + n.name;
+  bool has_namespace = false;
+  for (const auto &a : n.attributes) {
+    if (a.first == "xmlns") has_namespace = true;
+    // HTML lowercases attribute names; the SVG ones that matter are camel case.
+    std::string key = a.first;
+    if (key == "viewbox") key = "viewBox";
+    else if (key == "preserveaspectratio") key = "preserveAspectRatio";
+    out += " " + key + "=\"" + html_escape(a.second) + "\"";
+  }
+  if (!has_namespace && n.name == "svg") out += " xmlns=\"http://www.w3.org/2000/svg\"";
+  if (n.children.empty()) return out + "/>";
+  out += ">";
+  for (int child : n.children) out += serialize_svg_markup(d, child);
+  return out + "</" + n.name + ">";
+}
 void Page::request_navigation(const std::string &input) {
   if (navigations.size() < 8) {
     auto u = resolve_url(doc.url, input);
@@ -1784,6 +2018,18 @@ void Page::load(const Url &url, const std::string &html, const std::string &mime
   diagnostics = doc.diagnostics;
   delete js_->host();
   js_ = std::make_unique<js::Runtime>(new PageHost(*this));
+  // window.addEventListener: window-level listeners share the document root's list, so an event that
+  // bubbles to the top reaches them. Events that exist only on window (hashchange, resize) are
+  // dispatched there explicitly by the code that causes them.
+  js_->global().properties["addEventListener"] = js_->make_native([this](js::Values &a) {
+    if (a.size() > 1)
+      add_listener(doc.root, a[0].to_string(), a[1], listener_capture_option(a), listener_passive_option(a));
+    return js::Value();
+  });
+  js_->global().properties["removeEventListener"] = js_->make_native([this](js::Values &a) {
+    if (a.size() > 1) remove_listener(doc.root, a[0].to_string(), a[1], listener_capture_option(a));
+    return js::Value();
+  });
   js_->global().properties["location"] = js_->host_value(kLocation, "Location");
   js_->global().properties["localStorage"] = js_->host_value(kStorageLocal, "Storage");
   js_->global().properties["sessionStorage"] = js_->host_value(kStorageSession, "Storage");
@@ -2682,6 +2928,59 @@ void Page::rebuild() {
     if (lower(node.attribute("loading")) != "lazy")
       request(source.url, ResourceType::Image);
   }
+  // An inline <svg> is rendered to a synthetic image resource keyed by its markup, then laid out
+  // and painted like an <img>. Re-rendered only when the markup or size changes.
+  for (const Node &node : doc.nodes) {
+    if (node.type != Node::Type::Element || node.name != "svg") continue;
+    std::string markup = serialize_svg_markup(doc, node.id);
+    auto length_attribute = [&](const char *name) {
+      const std::string value = trim(node.attribute(name));
+      try {
+        size_t used = 0;
+        const double v = std::stod(value, &used);
+        if (used > 0 && std::isfinite(v) && v > 0 && v <= 4096) return v;
+      } catch (...) {}
+      return 0.0;
+    };
+    double svg_w = length_attribute("width"), svg_h = length_attribute("height");
+    if (svg_w <= 0 || svg_h <= 0) {
+      // fall back to the viewBox, then to the 300x150 an <svg> has by default
+      std::string box = node.attribute("viewBox", node.attribute("viewbox"));
+      double vx = 0, vy = 0, vw = 0, vh = 0;
+      if (std::sscanf(box.c_str(), "%lf%*[ ,]%lf%*[ ,]%lf%*[ ,]%lf", &vx, &vy, &vw, &vh) == 4 && vw > 0 && vh > 0) {
+        if (svg_w <= 0 && svg_h > 0) svg_w = svg_h * vw / vh;
+        else if (svg_h <= 0 && svg_w > 0) svg_h = svg_w * vh / vw;
+        else { svg_w = vw; svg_h = vh; }
+      }
+      if (svg_w <= 0) svg_w = 300;
+      if (svg_h <= 0) svg_h = 150;
+    }
+    markup += "<!-- " + std::to_string(int(svg_w)) + "x" + std::to_string(int(svg_h)) + " -->";
+    const std::string url = "inline-svg:" + std::to_string(node.id) + "/" +
+                            std::to_string(std::hash<std::string>{}(markup));
+    if (!resources_.count(url)) {
+      Resource inline_svg;
+      inline_svg.url = url;
+      inline_svg.ok = true;
+      inline_svg.status = 200;
+      inline_svg.mime = "image/svg+xml";
+      try {
+        Image image = render_svg(markup, int(std::lround(svg_w)), int(std::lround(svg_h)));
+        inline_svg.image_width = image.width;
+        inline_svg.image_height = image.height;
+        images_[url] = std::move(image);
+      } catch (const std::exception &e) {
+        inline_svg.ok = false;
+        inline_svg.error = std::string("SVG decode failed: ") + e.what();
+        diagnostics.push_back({"image", inline_svg.error});
+      }
+      resources_[url] = std::move(inline_svg);
+    }
+    ImageSource source;
+    source.url = url;
+    source.density = 1;
+    image_sources.emplace(node.id, source);
+  }
   for (const Style &style : styles)
     for (const std::string &layer : style.background_layers) {
       const std::string lowered_layer = lower(layer);
@@ -3031,6 +3330,11 @@ std::string Page::title() const {
 int Page::hit(double x, double y) const {
   int best = -1;
   double area = std::numeric_limits<double>::max();
+  // The topmost thing under the point is the one painted last (z-index, positioned and later
+  // siblings all show up as a later paint range), and among equals the smallest box wins, which is
+  // the innermost. Choosing by area alone sent a press under a menu to whatever it covered.
+  long best_order = -1;
+  int best_depth = -1;
   for (auto &[id, r] : layout_.boxes) {
     Rect visible = r;
     for (int parent = doc.nodes[id].parent; parent >= 0; parent = doc.nodes[parent].parent) {
@@ -3044,9 +3348,26 @@ int Page::hit(double x, double y) const {
       if (visible.w <= 0 || visible.h <= 0) break;
     }
     const double content_y = layout_.fixed_boxes.count(id) ? y : y + scroll_;
-    if (visible.contains(x, content_y) && visible.w * visible.h < area) {
+    if (!visible.contains(x, content_y)) continue;
+    // A node that painted nothing of its own (a control drawn by its parent, an empty wrapper) takes
+    // the paint position of its nearest painted ancestor, and then the smaller box wins as before.
+    long order = -1;
+    for (int owner = id; owner >= 0; owner = doc.nodes[owner].parent) {
+      const auto painted = layout_.paint_ranges.find(owner);
+      if (painted != layout_.paint_ranges.end()) {
+        order = long(painted->second.first);
+        break;
+      }
+    }
+    // Equal paint position and equal box (a wrapper that shrinks to its only child): the deeper node.
+    int depth = 0;
+    for (int up = doc.nodes[id].parent; up >= 0; up = doc.nodes[up].parent) ++depth;
+    const double box_area = visible.w * visible.h;
+    if (order > best_order || (order == best_order && (box_area < area || (box_area == area && depth > best_depth)))) {
       best = id;
-      area = visible.w * visible.h;
+      best_order = order;
+      best_depth = depth;
+      area = box_area;
     }
   }
   return best;
@@ -3225,8 +3546,19 @@ void Page::activate(int target) {
   if (dispatch(target, "click", event, true, true)) return;
   for (int node = target; node >= 0 && node < int(doc.nodes.size()); node = doc.nodes[node].parent)
     if (page_control_disabled(doc, node)) return;
-  if (doc.nodes[target].name == "label") {
-    const int control = label_control(doc, target);
+  // A press on the label, or on anything inside it that is not itself a control, activates the
+  // label's control: the custom switch markup puts spans (track, knob) inside the label.
+  int label_at = -1;
+  for (int n = target; n >= 0 && n < int(doc.nodes.size()); n = doc.nodes[n].parent) {
+    const std::string &tag = doc.nodes[n].name;
+    if (tag == "label") {
+      label_at = n;
+      break;
+    }
+    if (tag == "a" || tag == "button" || tag == "input" || tag == "select" || tag == "textarea") break;
+  }
+  if (label_at >= 0) {
+    const int control = label_control(doc, label_at);
     if (control >= 0 && !page_control_disabled(doc, control)) {
       set_focus(focusable_element(doc, control));
       activate(control);
@@ -3561,6 +3893,21 @@ static int focusable_element(const Document &doc, int target) {
   }
   return -1;
 }
+void Page::context_menu(double x, double y) {
+  keyboard_modality_ = false;
+  note_user_activation();
+  if (dirty_) rebuild();
+  const int target = hit(x, y);
+  if (target < 0) return;
+  auto event = js_->make_object();
+  event.object->properties["type"] = js::Value("contextmenu");
+  event.object->properties["target"] = js_->host_value(target);
+  event.object->properties["button"] = js::Value(2);
+  event.object->properties["clientX"] = js::Value(x);
+  event.object->properties["clientY"] = js::Value(y);
+  dispatch(target, "contextmenu", event, true, true);
+  dirty_ = true;
+}
 void Page::click(double x, double y) {
   keyboard_modality_ = false;
   if (suppress_click_) { suppress_click_ = false; return; }
@@ -3610,6 +3957,49 @@ void Page::click(double x, double y) {
       }
     }
     toggle_media(n);
+    return;
+  }
+  // S061: a click on a range input sets its value from where the thumb would sit.
+  for (int n = target; n >= 0 && n < int(doc.nodes.size()); n = doc.nodes[n].parent) {
+    const Node &node = doc.nodes[n];
+    if (node.type != Node::Type::Element || node.name != "input" ||
+        lower(node.attribute("type")) != "range")
+      continue;
+    auto box = layout_.boxes.find(n);
+    if (box == layout_.boxes.end()) break;
+    auto number = [&](const char *name, double fallback) {
+      try {
+        size_t used = 0;
+        const std::string text = node.attribute(name);
+        const double value = std::stod(text, &used);
+        return used > 0 && std::isfinite(value) ? value : fallback;
+      } catch (...) {
+        return fallback;
+      }
+    };
+    const double lo = number("min", 0);
+    double hi = number("max", 100);
+    if (hi <= lo) hi = lo + 100;
+    const std::string step_text = lower(node.attribute("step"));
+    const double step = step_text == "any" ? 0 : std::max(0.0, number("step", 1)) > 0 ? number("step", 1) : 1;
+    const Rect &r = box->second;
+    const double thumb = std::min(14.0, r.h);
+    const double span = std::max(1.0, r.w - thumb);
+    double value = lo + std::clamp((x - r.x - thumb / 2) / span, 0.0, 1.0) * (hi - lo);
+    if (step > 0) value = lo + std::round((value - lo) / step) * step;
+    value = std::clamp(value, lo, hi);
+    std::string text = std::to_string(value);
+    if (value == std::floor(value)) text = std::to_string(static_cast<long long>(value));
+    else {
+      while (!text.empty() && text.back() == '0') text.pop_back();
+      if (!text.empty() && text.back() == '.') text.pop_back();
+    }
+    if (text != node.attribute("value")) {
+      doc.nodes[n].set_attribute("value", text);
+      dirty_ = true;
+      dispatch(n, "input", js_->make_object(), true, false);
+      dispatch(n, "change", js_->make_object(), true, false);
+    }
     return;
   }
   if (target >= 0) activate(target);
@@ -3888,6 +4278,22 @@ void Page::paste_text(const std::string &text) {
   if (dispatch(focused_, "paste", event, true, true)) return;
   replace_editor_selection(focused_, text);
 }
+void Page::app_message(const Json &message) {
+  if (!js_) return;
+  auto &properties = js_->global().properties;
+  auto handler = properties.find("psychoChromeState");
+  if (handler == properties.end() || handler->second.type != js::Value::Type::Object ||
+      !handler->second.object || (!handler->second.object->function && !handler->second.object->native))
+    return;
+  try {
+    js_->call(handler->second, {from_json(*js_, message)});
+  } catch (const js::JsError &error) {
+    diagnostics.push_back({"js", "psychoChromeState threw: " + error.value.to_string()});
+  } catch (const std::exception &error) {
+    diagnostics.push_back({"js", std::string("psychoChromeState failed: ") + error.what()});
+  }
+  dirty_ = true;
+}
 void Page::composition_start() {
   const int node = focused_;
   if (node < 0 || node >= int(doc.nodes.size()) || !text_editor_control(doc.nodes[node])) return;
@@ -4058,6 +4464,20 @@ void Page::key(const std::string &key, const std::string &text) {
   }
   if (focused_ < 0 || focused_ >= int(doc.nodes.size())) return;
   auto &n = doc.nodes[focused_];
+  // Enter on a focused button or link, and Space on a focused button, checkbox or radio, press it
+  // the way a mouse click does (the same dispatch, so scripts and default actions both run).
+  if (key == "Enter" && (n.name == "button" || (n.name == "a" && !n.attribute("href").empty()))) {
+    activate(focused_);
+    return;
+  }
+  if (key == "Space" || key == " ") {
+    const std::string type = lower(n.attribute("type"));
+    if (n.name == "button" || (n.name == "input" && (type == "checkbox" || type == "radio" || type == "button" ||
+                                                      type == "submit" || type == "reset"))) {
+      activate(focused_);
+      return;
+    }
+  }
   if (key == "Enter") {
     int form = n.parent;
     while (form >= 0 && doc.nodes[form].name != "form")

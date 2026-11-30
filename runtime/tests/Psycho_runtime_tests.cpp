@@ -12,6 +12,7 @@
 #include "../permissions/Psycho_permissions.hpp"
 #include "../private/Psycho_private.hpp"
 #include "../diagnostics/Psycho_diagnostics.hpp"
+#include "../diagnostics/Psycho_diagnostics_page.hpp"
 #include "../crash/Psycho_crash.hpp"
 #include "../commandline/Psycho_commandline.hpp"
 #include "../logging/Psycho_logging.hpp"
@@ -495,6 +496,132 @@ int run_runtime_bus_tests(int &shared) {
     RT_CHECK(fetch_calls == 1 && rendered.payload.find("frame") != nullptr);
   }
 
+  // The renderer admits the diagnostics pages it must render (S038) ...
+  {
+    struct Pipe {
+      std::mutex mutex;
+      std::condition_variable ready;
+      std::deque<std::string> bytes;
+    } child_to_broker, broker_to_child;
+    auto read = [](Pipe &pipe, std::string &bytes, Error &error) {
+      std::unique_lock lock(pipe.mutex);
+      if (!pipe.ready.wait_for(lock, std::chrono::seconds(2),
+                               [&] { return !pipe.bytes.empty(); })) {
+        error = {"test.pipe.timeout", "timed out waiting for IPC bytes"};
+        return false;
+      }
+      bytes = std::move(pipe.bytes.front());
+      pipe.bytes.pop_front();
+      error = Error{};
+      return true;
+    };
+    auto write = [](Pipe &pipe, const std::string &bytes, Error &error) {
+      {
+        std::lock_guard lock(pipe.mutex);
+        pipe.bytes.push_back(bytes);
+      }
+      pipe.ready.notify_one();
+      error = Error{};
+      return true;
+    };
+    Schemas schemas = Schemas::stock();
+    ProcessTransport child(
+        capabilities_for(Role::Renderer), schemas,
+        [&](std::string &bytes, Error &error) { return read(broker_to_child, bytes, error); },
+        [&](const std::string &bytes, Error &error) {
+          return write(child_to_broker, bytes, error);
+        }, true);
+    ProcessTransport broker(
+        capabilities_for(Role::Broker), schemas,
+        [&](std::string &bytes, Error &error) { return read(child_to_broker, bytes, error); },
+        [&](const std::string &bytes, Error &error) {
+          return write(broker_to_child, bytes, error);
+        }, true);
+    RendererWorker worker(child, broker_fetcher(child));
+    Error worker_error;
+    bool worker_served = false;
+    std::thread child_thread([&] { worker_served = worker.serve_one(worker_error); });
+    RendererProcessClient client(broker);
+    int fetch_calls = 0;
+    Host::Fetcher fetch = [&](const std::string &url, ResourceType) {
+      ++fetch_calls;
+      Resource resource;
+      resource.url = url;
+      resource.mime = "text/html";
+      resource.text = "<html><body><h1>broker fetched document</h1></body></html>";
+      return resource;
+    };
+    Envelope rendered;
+    Error error;
+    const bool navigated = client.navigate("psychovault://version", fetch, rendered, error);
+    child_thread.join();
+    RT_CHECK(navigated && worker_served && !worker_error && rendered.is_response &&
+             rendered.payload.flag("ok"));
+    RT_CHECK(fetch_calls == 1 && rendered.payload.find("frame") != nullptr);
+  }
+
+  {
+    struct Pipe {
+      std::mutex mutex;
+      std::condition_variable ready;
+      std::deque<std::string> bytes;
+    } child_to_broker, broker_to_child;
+    auto read = [](Pipe &pipe, std::string &bytes, Error &error) {
+      std::unique_lock lock(pipe.mutex);
+      if (!pipe.ready.wait_for(lock, std::chrono::seconds(2),
+                               [&] { return !pipe.bytes.empty(); })) {
+        error = {"test.pipe.timeout", "timed out waiting for IPC bytes"};
+        return false;
+      }
+      bytes = std::move(pipe.bytes.front());
+      pipe.bytes.pop_front();
+      error = Error{};
+      return true;
+    };
+    auto write = [](Pipe &pipe, const std::string &bytes, Error &error) {
+      {
+        std::lock_guard lock(pipe.mutex);
+        pipe.bytes.push_back(bytes);
+      }
+      pipe.ready.notify_one();
+      error = Error{};
+      return true;
+    };
+    Schemas schemas = Schemas::stock();
+    ProcessTransport child(
+        capabilities_for(Role::Renderer), schemas,
+        [&](std::string &bytes, Error &error) { return read(broker_to_child, bytes, error); },
+        [&](const std::string &bytes, Error &error) {
+          return write(child_to_broker, bytes, error);
+        }, true);
+    ProcessTransport broker(
+        capabilities_for(Role::Broker), schemas,
+        [&](std::string &bytes, Error &error) { return read(child_to_broker, bytes, error); },
+        [&](const std::string &bytes, Error &error) {
+          return write(broker_to_child, bytes, error);
+        }, true);
+    RendererWorker worker(child, broker_fetcher(child));
+    Error worker_error;
+    bool worker_served = false;
+    std::thread child_thread([&] { worker_served = worker.serve_one(worker_error); });
+    RendererProcessClient client(broker);
+    int fetch_calls = 0;
+    Host::Fetcher fetch = [&](const std::string &url, ResourceType) {
+      ++fetch_calls;
+      Resource resource;
+      resource.url = url;
+      resource.mime = "text/html";
+      resource.text = "<html><body><h1>broker fetched document</h1></body></html>";
+      return resource;
+    };
+    Envelope rendered;
+    Error error;
+    (void)client.navigate("psychovault://history", fetch, rendered, error);
+    child_thread.join();
+    // ... and still refuses a registered page it has no loader for yet (history).
+    RT_CHECK(worker_served && !rendered.payload.flag("ok") && fetch_calls == 0);
+  }
+
 #ifndef _WIN32
   // The production process farm must fail closed on platforms without its
   // Windows launcher; it must never report fake in-memory workers as children.
@@ -503,6 +630,7 @@ int run_runtime_bus_tests(int &shared) {
     Error error;
     RT_CHECK(!farm.start("unused-renderer", 2, error));
     RT_CHECK(farm.size() == 0 && error.code == "process.spawn");
+    RT_CHECK(farm.take_failed_leases().empty());
     farm.shutdown();
     RT_CHECK(farm.size() == 0);
   }
@@ -522,6 +650,25 @@ int run_runtime_bus_tests(int &shared) {
     const std::string renderer_path_arg(
         reinterpret_cast<const char *>(renderer_path_utf8.data()),
         renderer_path_utf8.size());
+    // Where the DirectWrite start-up time goes. The first measurement uses the bundled
+    // UI font (no system font enumeration needed); the second asks for an installed
+    // family, which fetches the system collection. Timings only: no assertion on speed.
+    {
+      Canvas probe(8, 8, 0xffffffff);
+      auto timed = [&](const char *family) {
+        const auto began = std::chrono::steady_clock::now();
+        const double width = probe.text_width("PsychoVault", 14, false, family, 400);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - began).count();
+        RT_CHECK(width > 0);
+        return elapsed;
+      };
+      const auto ui_us = timed("PsychoVault UI");
+      const auto system_us = timed("Segoe UI");
+      const auto again_us = timed("PsychoVault UI");
+      std::cout << "DIRECTWRITE_FIRST_UI_FONT_US=" << ui_us
+                << " FIRST_SYSTEM_FONT_US=" << system_us << " WARM_US=" << again_us << "\n";
+    }
     RendererProcessFarm farm;
     Error error;
     const bool farm_started = farm.start(renderer_path_arg, 2, error);
@@ -593,6 +740,26 @@ int run_runtime_bus_tests(int &shared) {
     const std::string profile_file_arg(
         reinterpret_cast<const char *>(profile_file_utf8.data()),
         profile_file_utf8.size());
+    // Positive control: the unsandboxed broker must be able to read this same
+    // file and connect to this same listener. Without it, a child "denial" could
+    // just be a bad path or a dead socket.
+    {
+      HANDLE control_file = CreateFileW(profile_file.c_str(), GENERIC_READ,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      RT_CHECK(control_file != INVALID_HANDLE_VALUE);
+      char control_byte = 0;
+      DWORD control_read = 0;
+      RT_CHECK(ReadFile(control_file, &control_byte, 1, &control_read, nullptr) != FALSE &&
+               control_read == 1);
+      CloseHandle(control_file);
+      SOCKET control_socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      RT_CHECK(control_socket != INVALID_SOCKET);
+      RT_CHECK(connect(control_socket, reinterpret_cast<sockaddr *>(&loopback),
+                       sizeof(loopback)) == 0);
+      closesocket(control_socket);
+      std::cout << "ISOLATION_CONTROL=broker_can_read_and_connect\n";
+    }
     Envelope isolation_reply;
     RT_CHECK(farm.probe_isolation(1, profile_file_arg, "127.0.0.1",
                                   ntohs(loopback.sin_port), isolation_reply, error));
@@ -1279,10 +1446,10 @@ int run_runtime_bus_tests(int &shared) {
     RT_CHECK(!schemas.validate("internal:fetch", fetchless, e) &&
              e.code == "schema.missing");
 
-    // The stock registry: my nine pages, fixed address space, all web-sealed.
-    const char *names[] = {"newtab",  "settings", "history", "downloads",
+    // The stock registry: my ten pages, fixed address space, all web-sealed.
+    const char *names[] = {"newtab",  "chrome", "settings", "history", "downloads",
                            "extensions", "apps",  "version", "nettest", "crash"};
-    RT_CHECK(registry.pages().size() == 9);
+    RT_CHECK(registry.pages().size() == 10);
     for (const char *name : names) RT_CHECK(registry.find(name) != nullptr);
     RT_CHECK(registry.find("newtab")->category == "shell");
     RT_CHECK(registry.find("nettest")->category == "diagnostics");
@@ -1519,10 +1686,39 @@ int run_runtime_bus_tests(int &shared) {
     RT_CHECK(shell.page_world().run("typeof psycho").string == "object");
     RT_CHECK(shell.page_world().run("typeof psycho.settings.get").string == "function");
     RT_CHECK(shell.page_world().run("typeof psycho.internal.list").string == "function");
+    // The settings page alone has the password vault and history clearing (see kSettingsProfile).
+    RT_CHECK(shell.page_world().run("typeof psycho.vault.unlock").string == "function");
+    RT_CHECK(shell.page_world().run("typeof psycho.history.clear").string == "function");
+    // No other page, internal or web, has the vault.
+    for (const char *other : {"newtab", "chrome"}) {
+      std::vector<Error> other_log;
+      AppHost other_host(72, registry.find(other), {fake_bus, [&other_log](const Error &e4) {
+                                                      other_log.push_back(e4);
+                                                    }});
+      RT_CHECK(other_host.page_world().run("typeof psycho.vault").string == "undefined");
+      if (std::string(other) == "chrome") {
+        // The shell's frame bridge asks this same table, so every method the frame page can call is also
+        // one the shell lets through, and nothing else is.
+        RT_CHECK(chrome_profile_allows(Channel::Ws, "ws:open") && chrome_profile_allows(Channel::Perf, "perf:sleep") &&
+                 chrome_profile_allows(Channel::Tab, "tab:move") && chrome_profile_allows(Channel::Extensions, "extensions:toggle"));
+        RT_CHECK(!chrome_profile_allows(Channel::Vault, "vault:list") && !chrome_profile_allows(Channel::Extensions, "extensions:remove") &&
+                 !chrome_profile_allows(Channel::Tab, "ws:open"));
+      }
+      if (std::string(other) == "newtab") {
+        RT_CHECK(other_host.page_world().run("typeof psycho.extensions").string == "undefined");
+      } else {
+        // The frame's Extensions panel may switch an extension on or off, and nothing more.
+        RT_CHECK(other_host.page_world().run("typeof psycho.extensions.toggle").string == "function");
+        RT_CHECK(other_host.page_world().run("typeof psycho.extensions.list").string == "undefined");
+        RT_CHECK(other_host.page_world().run("typeof psycho.extensions.remove").string == "undefined");
+        RT_CHECK(other_host.page_world().run("typeof psycho.extensions.addfolder").string == "undefined");
+      }
+    }
     // Extension-less means exactly that: these namespaces do not exist here.
-    RT_CHECK(shell.page_world().run("typeof psycho.vault").string == "undefined");
     RT_CHECK(shell.page_world().run("typeof psycho.proton").string == "undefined");
-    RT_CHECK(shell.page_world().run("typeof psycho.extensions").string == "undefined");
+    // The settings page manages extensions (list, enable, remove, add a folder); nothing else may.
+    RT_CHECK(shell.page_world().run("typeof psycho.extensions.list").string == "function");
+    RT_CHECK(shell.page_world().run("typeof psycho.extensions.install").string == "undefined");
     // The S029 freeze law holds through the host layer.
     RT_CHECK(shell.page_world().run("Object.isFrozen(psycho.settings)").boolean);
     RT_CHECK(shell.page_world().run("psycho.settings.get({key: 'theme'}).value").string ==
@@ -2740,8 +2936,190 @@ int run_runtime_bus_tests(int &shared) {
     RT_CHECK(version_page.kind() == PageKind::Diagnostics &&
              version_page.page_world().run("typeof psycho.diagnostics.version").string ==
                  "function");
+    // The browser-chrome page alone may close tabs, navigate and control the window; the new-tab
+    // page, which also gets a facade, gets none of that.
+    AppHost chrome(78, registry.find("chrome"), {bus, {}});
+    for (const char *call : {"tab.close", "tab.new", "tab.activate", "nav.go", "nav.back", "nav.forward",
+                             "nav.reload", "nav.home", "win.minimize", "win.maximize", "win.close"}) {
+      const std::string probe = std::string("typeof psycho.") + call;
+      RT_CHECK(chrome.page_world().run(probe).string == "function");
+    }
+    RT_CHECK(chrome.page_world().run("typeof psycho.settings").string == "undefined");
+    AppHost newtab_page(79, registry.find("newtab"), {bus, {}});
+    RT_CHECK(newtab_page.page_world().run("typeof psycho.tab.new").string == "function");
+    RT_CHECK(newtab_page.page_world().run("typeof psycho.tab.close").string == "undefined");
+    RT_CHECK(newtab_page.page_world().run("typeof psycho.nav").string == "undefined");
+    RT_CHECK(newtab_page.page_world().run("typeof psycho.win").string == "undefined");
     AppHost web(77, nullptr, {bus, {}});
     RT_CHECK(web.page_world().run("typeof psycho").string == "undefined");
+  }
+
+  // S032 stock chords: the shell's table binds without a refusal, and each chord
+  // resolves from the key event the shell builds for it.
+  {
+    ShortcutRegistry registry;
+    Error e;
+    RT_CHECK(bind_stock_shortcuts(registry, e) && !e);
+    RT_CHECK(registry.size() == stock_shortcuts().size());
+    auto chord = [&](bool ctrl, bool shift, const char *key) {
+      KeyEvent event;
+      event.ctrl = ctrl;
+      event.shift = shift;
+      event.key = key;
+      return registry.resolve(event, KeyContext{});
+    };
+    RT_CHECK(chord(true, false, "T") == "tab.new");
+    RT_CHECK(chord(true, true, "T") == "tab.reopen");
+    RT_CHECK(chord(true, false, "Tab") == "tab.next");
+    RT_CHECK(chord(true, true, "Tab") == "tab.previous");
+    RT_CHECK(chord(true, false, "=") == "zoom.in");
+    RT_CHECK(chord(true, false, "-") == "zoom.out");
+    RT_CHECK(chord(false, false, "F5") == "page.reload");
+    RT_CHECK(chord(true, true, "Left") == "tab.move-left");
+    RT_CHECK(chord(true, false, "Z").empty());
+    RT_CHECK(chord(false, false, "T").empty());
+  }
+
+  // S027 additions the shell relies on: a configurable bound, visit() reloading the
+  // address on screen, replace_url() rewriting without growing, and restore().
+  {
+    Error e;
+    WebContents::Seams seams;
+    seams.history_limit = 512;
+    seams.admit = [](const std::string &raw, std::string &canon, Error &) {
+      canon = raw;
+      return true;
+    };
+    WebContents contents(1, 1, std::move(seams));
+    for (int i = 0; i < 600; ++i) {
+      RT_CHECK(contents.visit("https://example.test/" + std::to_string(i), e) > 0);
+      RT_CHECK(contents.commit("t", "", e));
+    }
+    RT_CHECK(contents.history().size() == 512 && contents.index() == 511);
+    const int reloaded = contents.visit("https://example.test/599", e);
+    RT_CHECK(reloaded > 0 && contents.pending() &&
+             contents.pending()->kind == NavKind::Reload);
+    RT_CHECK(contents.commit("t", "", e) && contents.history().size() == 512);
+    RT_CHECK(contents.replace_url("https://example.test/final", e) &&
+             contents.current()->url == "https://example.test/final" &&
+             contents.history().size() == 512);
+    WebContents fresh(2, 2, WebContents::Seams{});
+    RT_CHECK(!fresh.replace_url("https://example.test/x", e) && e.code == "nav.no-entry");
+    std::vector<HistoryEntry> saved;
+    for (const char *url : {"https://a.test/", "https://b.test/", "https://c.test/"}) {
+      HistoryEntry entry;
+      entry.url = url;
+      saved.push_back(entry);
+    }
+    saved.push_back(HistoryEntry{0, "ftp://bad.test/", "", "", 0}); // refused by the default policy
+    RT_CHECK(fresh.restore(saved, 1, e) && fresh.history().size() == 3 && fresh.index() == 1 &&
+             fresh.can_go_back() && fresh.can_go_forward() && fresh.pending() == nullptr);
+    RT_CHECK(fresh.restore({}, 5, e) && fresh.index() == -1 && fresh.history().empty());
+    WebContents defaults(3, 3, WebContents::Seams{});
+    for (int i = 0; i < 120; ++i) {
+      RT_CHECK(defaults.go("https://example.test/" + std::to_string(i), e) > 0);
+      RT_CHECK(defaults.commit("", "", e));
+    }
+    RT_CHECK(defaults.history().size() == 100);
+  }
+
+  // S026 additions the shell relies on: forgetting a window's tabs without
+  // remembering them, and clearing the closed stack.
+  {
+    TabModel model;
+    Error e;
+    RT_CHECK(model.attach_window(1, e));
+    const int a = model.open_tab(1, "a", -1, e);
+    const int b = model.open_tab(1, "b", -1, e);
+    RT_CHECK(a > 0 && b > a && model.close_tab(b, e) && model.closed().size() == 1);
+    model.clear_closed();
+    RT_CHECK(model.closed().empty());
+    RT_CHECK(model.forget_all(1, e) && model.order(1).empty() && model.closed().empty());
+    RT_CHECK(model.active_in(1) == nullptr && model.find(a) == nullptr);
+    RT_CHECK(!model.forget_all(9, e) && e.code == "tabs.window-missing");
+    const int c = model.open_tab(1, "c", -1, e);
+    RT_CHECK(c > b && model.active_in(1) && model.active_in(1)->id == c);
+  }
+
+  // Regression: the IME preedit command carries a caret offset. The process
+  // schema once refused it ("field 'caret' is not allowed"), so no composition
+  // update ever reached a page. Found by the Windows services smoke.
+  {
+    Schemas schemas = Schemas::stock();
+    Json update = Json::make_object();
+    update.set("tag", Json("compositionupdate"));
+    update.set("text", Json("ab"));
+    update.set("caret", Json(2));
+    Error e;
+    RT_CHECK(schemas.validate("renderer:input", update, e));
+    update.set("caret", Json("two")); // still typed
+    RT_CHECK(!schemas.validate("renderer:input", update, e));
+  }
+
+  // S028 bare-page lookup: only a registered page with no path, query or
+  // fragment names a document; lookalikes and guesses name nothing.
+  {
+    const InternalRegistry registry = InternalRegistry::stock();
+    RT_CHECK(plain_internal_page(registry, "psychovault://newtab") == "newtab");
+    RT_CHECK(plain_internal_page(registry, "psychovault://newtab/") == "newtab");
+    RT_CHECK(plain_internal_page(registry, "PSYCHOVAULT://Version") == "version");
+    RT_CHECK(plain_internal_page(registry, "psychovault://newtab/app.js").empty());
+    RT_CHECK(plain_internal_page(registry, "psychovault://newtab?x=1").empty());
+    RT_CHECK(plain_internal_page(registry, "psychovault://newtab#frag").empty());
+    RT_CHECK(plain_internal_page(registry, "psychovault://nope").empty());
+    RT_CHECK(plain_internal_page(registry, "psychovault://newtab/../history").empty());
+    RT_CHECK(plain_internal_page(registry, "http://newtab").empty());
+  }
+
+  // S038 pages: psychovault://nettest and psychovault://version render as plain
+  // HTML that reports exactly what the service said. Unwired stages read as
+  // unavailable (never passed), values are escaped, and a missing version
+  // source shows no facts.
+  {
+    Error e;
+    DiagnosticsService unwired({});
+    const std::string nettest = render_nettest_page(unwired.run_nettest());
+    size_t at = 0;
+    bool in_order = true;
+    for (const auto &name : DiagnosticsService::stage_names()) {
+      const size_t found = nettest.find(">" + name + " - ", at);
+      if (found == std::string::npos) { in_order = false; break; }
+      at = found;
+    }
+    RT_CHECK(in_order);
+    RT_CHECK(nettest.find("passed") == std::string::npos);
+    RT_CHECK(nettest.find("diagnostics.unavailable") != std::string::npos);
+    RT_CHECK(nettest.find("<script") == std::string::npos);
+
+    DiagnosticStageResult hostile;
+    hostile.name = "dns";
+    hostile.ok = true;
+    hostile.detail = "<img src=x onerror=alert(1)> & \"quoted\"";
+    const std::string escaped = render_nettest_page({hostile});
+    RT_CHECK(escaped.find("<img") == std::string::npos &&
+             escaped.find("&lt;img") != std::string::npos &&
+             escaped.find("&amp;") != std::string::npos &&
+             escaped.find("&quot;quoted&quot;") != std::string::npos &&
+             escaped.find("passed") != std::string::npos);
+    DiagnosticStageResult failed;
+    failed.name = "tls";
+    failed.detail = "handshake refused";
+    RT_CHECK(render_nettest_page({failed}).find("failed") != std::string::npos);
+
+    VersionInfo info;
+    info.runtime_version = "0.12.0";
+    info.engine_version = "0.12.0";
+    info.profile = "private";
+    info.flags = {"--private"};
+    const std::string version = render_version_page(true, info, Error{});
+    RT_CHECK(version.find("0.12.0") != std::string::npos &&
+             version.find("--private") != std::string::npos &&
+             version.find("none provided") != std::string::npos);
+    Error refusal{"diagnostics.version-failed", "no source"};
+    const std::string missing = render_version_page(false, VersionInfo{}, refusal);
+    RT_CHECK(missing.find("diagnostics.version-failed") != std::string::npos &&
+             missing.find("0.12.0") == std::string::npos);
+    (void)e;
   }
 
   // S039 renderer recovery: persist each attributed crash/hang, replace the
@@ -2964,6 +3342,32 @@ int run_runtime_bus_tests(int &shared) {
     RT_CHECK(rejected({"--smoke", "--capture", "out.png", "--smoke-bridge-url",
                        "https://example.test/", "--smoke-bridge-url",
                        "https://example.org/"}, "commandline.duplicate-option"));
+    RT_CHECK(rejected({"--smoke-services"}, "commandline.smoke-services-mode"));
+    RT_CHECK(rejected({"--smoke-tabs"}, "commandline.smoke-tabs-mode"));
+    RT_CHECK(rejected({"--smoke", "--smoke-tabs"}, "commandline.smoke-tabs-mode"));
+    RT_CHECK(rejected({"--smoke", "--capture", "o.png", "--smoke-tabs", "--smoke-tabs"},
+                      "commandline.duplicate-option"));
+    {
+      CommandLineOptions tabs_options;
+      Error tabs_error;
+      RT_CHECK(parse_command_line({"--smoke", "--capture", "o.png", "--smoke-tabs"},
+                                  tabs_options, tabs_error) &&
+               tabs_options.smoke_tabs);
+      CommandLineOptions chrome_options;
+      Error chrome_error;
+      RT_CHECK(parse_command_line({"--chrome"}, chrome_options, chrome_error) && chrome_options.chrome &&
+               !chrome_options.smoke_chrome);
+      CommandLineOptions chrome_smoke;
+      RT_CHECK(parse_command_line({"--smoke", "--capture", "o.png", "--smoke-chrome"}, chrome_smoke,
+                                  chrome_error) && chrome_smoke.smoke_chrome && chrome_smoke.chrome);
+    }
+    RT_CHECK(rejected({"--smoke-chrome"}, "commandline.smoke-chrome-mode"));
+    {
+      CommandLineOptions bare;
+      Error bare_error;
+      RT_CHECK(parse_command_line({"--no-chrome"}, bare, bare_error) && bare.no_chrome && !bare.chrome);
+    }
+    RT_CHECK(rejected({"--smoke-settings"}, "commandline.smoke-settings-mode"));
     RT_CHECK(rejected({"--private", "--private"}, "commandline.duplicate-option"));
     RT_CHECK(rejected({"--profile", "one", "--profile", "two"},
                       "commandline.duplicate-option"));

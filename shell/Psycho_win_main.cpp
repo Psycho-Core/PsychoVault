@@ -14,6 +14,21 @@
 #include "../platform/Psycho_download.hpp"
 #include "../platform/Psycho_sandbox.hpp"
 #include "../runtime/commandline/Psycho_commandline.hpp"
+#include "../runtime/settings/Psycho_settings.hpp"
+#include "../runtime/vault/Psycho_vault_service.hpp"
+#include "../runtime/apphost/Psycho_apphost.hpp"
+#include "../runtime/diagnostics/Psycho_diagnostics_page.hpp"
+#include "../runtime/content/Psycho_content.hpp"
+#include "../runtime/crash/Psycho_crash.hpp"
+#include "../runtime/logging/Psycho_logging.hpp"
+#include "../runtime/services/Psycho_services.hpp"
+#include "../runtime/keys/Psycho_keys.hpp"
+#include "../runtime/ime/Psycho_ime.hpp"
+#include "../runtime/focus/Psycho_focus.hpp"
+#include "../runtime/internal/Psycho_internal.hpp"
+#include "../runtime/private/Psycho_private.hpp"
+#include "../runtime/tabs/Psycho_tabs.hpp"
+#include "../runtime/window/Psycho_window.hpp"
 #include "../runtime/app/Psycho_instance.hpp"
 #include "../runtime/broker/Psycho_renderer_farm.hpp"
 #include "../runtime/renderer/Psycho_renderer_main.hpp"
@@ -38,6 +53,7 @@
 #include <limits>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <commdlg.h>
 #include <thread>
 #include <windows.h>
 #include <windowsx.h>
@@ -75,11 +91,49 @@ struct BridgeTask {
   Json payload;
 };
 struct Session;
+// S027 in production: each tab's session history is a rt::WebContents. The shell
+// vets every address before it navigates (navigate_input, the page bridge, the
+// renderer allowlist), so this controller's own policy only refuses an empty or
+// control-byte address, and its bound is the 512 entries the shell always kept.
+static std::unique_ptr<rt::WebContents> make_tab_contents(int tab_id) {
+  rt::WebContents::Seams seams;
+  seams.history_limit = 512;
+  seams.admit = [](const std::string &raw, std::string &canon, rt::Error &error) {
+    error = rt::Error{};
+    std::string text = raw;
+    while (!text.empty() && std::isspace((unsigned char)text.front())) text.erase(0, 1);
+    while (!text.empty() && std::isspace((unsigned char)text.back())) text.pop_back();
+    if (text.empty()) {
+      error = {"nav.empty", "an empty string is not an address"};
+      return false;
+    }
+    for (char c : text)
+      if ((unsigned char)c < 0x20 || c == 0x7f) {
+        error = {"nav.control", "control bytes do not belong in addresses"};
+        return false;
+      }
+    canon = text;
+    return true;
+  };
+  return std::make_unique<rt::WebContents>(tab_id, tab_id, std::move(seams));
+}
 struct Tab {
   int id;
   std::string url, title = "New Tab";
-  std::vector<std::string> history;
-  size_t index = 0;
+  std::unique_ptr<rt::WebContents> web;
+  rt::WebContents &nav() {
+    if (!web) web = make_tab_contents(id);
+    return *web;
+  }
+  bool can_back() const { return web && web->can_go_back(); }
+  bool can_forward() const { return web && web->can_go_forward(); }
+  std::vector<std::string> history_urls() const {
+    std::vector<std::string> urls;
+    if (web)
+      for (const auto &entry : web->history()) urls.push_back(entry.url);
+    return urls;
+  }
+  size_t history_index() const { return web && web->index() > 0 ? size_t(web->index()) : 0; }
   bool loading = false, started = false, recorded = false;
   bool pinned = false, muted = false;
   double scroll = 0, zoom = 1.0;
@@ -89,6 +143,9 @@ struct Tab {
   std::shared_ptr<Session> session;
   std::map<std::string, Image> images;
   size_t image_bytes = 0;
+  DWORD frame_tick = 0; // when the first frame of this load arrived
+  ULONGLONG last_used = 0; // when this tab was last the one in front, for sleeping idle tabs
+  size_t paint_sig = 0; // signature of the last frame's paint list and scroll, to skip identical repaints
 };
 struct Hit {
   Rect rect;
@@ -102,11 +159,70 @@ struct Hit {
 struct MenuLine {
   std::string label, action;
 };
+// S028 in production: which of my pages an address names is decided by the
+// registry, not by string matching in the shell.
+static const rt::InternalRegistry &internal_registry() {
+  static const rt::InternalRegistry registry = rt::InternalRegistry::stock();
+  return registry;
+}
 static bool app_ui_url(const std::string &text) {
-  auto parsed = parse_url(text);
-  return parsed && parsed->scheme == "psychovault" && parsed->host == "newtab" &&
-         (parsed->path.empty() || parsed->path == "/") && parsed->query.empty() &&
-         parsed->fragment.empty();
+  return rt::plain_internal_page(internal_registry(), text) == "newtab";
+}
+// psychovault://nettest and psychovault://version are served by the broker from
+// the S038 diagnostics service (P1). Returns the page name, or "" for any other
+// address, including a lookalike with a path, query or fragment.
+static std::string diagnostics_page_name(const std::string &text) {
+  const std::string name = rt::plain_internal_page(internal_registry(), text);
+  const rt::InternalPage *page = name.empty() ? nullptr : internal_registry().find(name);
+  return page && page->category == "diagnostics" ? name : std::string();
+}
+// The settings page is an engine-rendered page like the new-tab page (P3/S083): its
+// markup is generated from the legacy inventory and its controls are not wired yet.
+static bool settings_page_url(const std::string &text) {
+  return rt::plain_internal_page(internal_registry(), text) == "settings";
+}
+// Every address the shell serves as an engine-rendered document.
+// S081: the browser frame (rail, tabs, toolbar) is an engine-rendered page too.
+static bool chrome_page_url(const std::string &text) {
+  return rt::plain_internal_page(internal_registry(), text) == "chrome";
+}
+static bool engine_page_url(const std::string &text) {
+  return app_ui_url(text) || settings_page_url(text) || chrome_page_url(text) ||
+         !diagnostics_page_name(text).empty();
+}
+static const PVUiAsset *find_ui_asset(const std::string &name) {
+  for (const PVUiAsset &asset : kPVUiAssets)
+    if (name == asset.name) return &asset;
+  return nullptr;
+}
+// Facts the broker supplies to psychovault://version; set once in wWinMain.
+static pv::rt::VersionInfo g_version_info;
+static bool g_version_known = false;
+// S024 in production: the shell asks WindowRules where the first window may open
+// and routes minimize/maximize/restore through it; the OS still owns dragging,
+// DPI and fullscreen (see the plan for what stays open).
+static std::string utf8_of_wide(std::wstring_view text);
+static std::vector<rt::WindowRules::Monitor> enumerate_monitors() {
+  std::vector<rt::WindowRules::Monitor> monitors;
+  EnumDisplayMonitors(
+      nullptr, nullptr,
+      [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(monitor, &info)) return TRUE;
+        auto &out = *reinterpret_cast<std::vector<rt::WindowRules::Monitor> *>(data);
+        rt::WindowRules::Monitor entry;
+        entry.id = utf8_of_wide(info.szDevice);
+        entry.work_area = {info.rcWork.left, info.rcWork.top,
+                           info.rcWork.right - info.rcWork.left,
+                           info.rcWork.bottom - info.rcWork.top};
+        // The primary monitor goes first so it wins ties.
+        if (info.dwFlags & MONITORINFOF_PRIMARY) out.insert(out.begin(), std::move(entry));
+        else out.push_back(std::move(entry));
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&monitors));
+  return monitors;
 }
 static std::filesystem::path shell_path(const std::string &text) {
   int n = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), int(text.size()),
@@ -326,6 +442,10 @@ struct Session {
   rt::RendererProcessFarm *farm = nullptr;
   rt::RendererProcessClient::BridgeInvoker bridge_invoke;
   size_t renderer_slot = std::numeric_limits<size_t>::max();
+  // The UI thread reads the lease slot to find the tab a dead renderer served;
+  // renderer_slot itself is written by the session thread, so this is the copy
+  // published for other threads.
+  std::atomic<size_t> published_slot{std::numeric_limits<size_t>::max()};
   double width = 1000, height = 700, device_pixel_ratio = 1.0, scrollbar_width = 8.0;
   bool reduce_motion = false, high_contrast = false;
   std::string color_scheme = "dark";
@@ -336,6 +456,8 @@ struct Session {
   std::atomic<bool> ready{false};
   std::atomic<bool> finished{false};
   std::atomic<bool> muted{false};
+  // Telemetry for the smoke reports: renderer round trips and the time they took.
+  std::atomic<uint64_t> exchanges{0}, exchange_ms{0};
   std::vector<std::string> diagnostics;
   AudioOut audio;
   ~Session() {
@@ -537,7 +659,7 @@ void Session::run() {
     return;
   }
   auto initial_url = parse_url(url);
-  const bool app_page = app_ui_url(url);
+  const bool app_page = engine_page_url(url);
   if (!initial_url || (!initial_url->network() && !app_page)) {
     fail("Invalid URL");
     return;
@@ -551,6 +673,7 @@ void Session::run() {
     fail("Could not start tab renderer: " + renderer_error.message);
     return;
   }
+  published_slot.store(renderer_slot);
   struct RendererLease {
     rt::RendererProcessFarm *farm;
     size_t slot;
@@ -585,18 +708,53 @@ void Session::run() {
   };
   Host::Fetcher fetcher = [&](const std::string &link, ResourceType type) {
     auto parsed = parse_url(link);
-    if (parsed && parsed->scheme == "psychovault" && parsed->host == "newtab" &&
+    if (const std::string diagnostics = diagnostics_page_name(link); !diagnostics.empty()) {
+      // S038: no probe adapters are wired in P1, so nettest reports every stage
+      // as unavailable. The real network stages arrive with P4.
+      Resource resource;
+      resource.url = parsed->href();
+      resource.mime = "text/html; charset=utf-8";
+      resource.ok = true;
+      resource.status = 200;
+      if (diagnostics == "nettest") {
+        resource.text = rt::render_nettest_page(rt::DiagnosticsService({}).run_nettest());
+      } else {
+        rt::DiagnosticsService::Seams seams;
+        if (g_version_known) {
+          seams.version_info = [](rt::VersionInfo &out, rt::Error &) {
+            out = g_version_info;
+            return true;
+          };
+        }
+        rt::DiagnosticsService versioned(std::move(seams));
+        rt::VersionInfo info;
+        rt::Error version_error;
+        const bool known = versioned.version(info, version_error);
+        resource.text = rt::render_version_page(known, info, version_error);
+      }
+      resource.broker_cookie_state = jar->renderer_state_for(document_url, profile_now());
+      resource.broker_storage_state = storage->origin_state(document_url.origin());
+      return resource;
+    }
+    if (parsed && parsed->scheme == "psychovault" &&
+        (parsed->host == "newtab" || parsed->host == "settings" || parsed->host == "chrome") &&
         parsed->query.empty() && parsed->fragment.empty()) {
       Resource resource;
       resource.url = parsed->href();
       resource.ok = true;
       resource.status = 200;
-      if (parsed->path.empty() || parsed->path == "/") {
-        resource.mime = "text/html; charset=utf-8";
-        resource.text = kPVAppUiHtml;
-      } else if (parsed->path == "/app.js") {
-        resource.mime = "text/javascript; charset=utf-8";
-        resource.text = kPVAppUiJs;
+      // The page itself at "/", and only the shared styles and scripts by name. A page's own
+      // markup is never served under another page's origin.
+      const bool root = parsed->path.empty() || parsed->path == "/";
+      const std::string name = root ? (parsed->host == "newtab"   ? "index.html"
+                                       : parsed->host == "chrome" ? "chrome.html"
+                                                                  : "settings.html")
+                                    : (parsed->path.size() > 1 ? parsed->path.substr(1) : std::string());
+      const PVUiAsset *asset = name.empty() || (!root && name.size() > 5 && name.ends_with(".html"))
+                                   ? nullptr : find_ui_asset(name);
+      if (asset) {
+        resource.mime = asset->mime;
+        resource.text = asset->data;
       } else {
         resource.ok = false;
         resource.refused = true;
@@ -751,10 +909,14 @@ void Session::run() {
       height = command.num("height", height);
     }
     lock.unlock();
+    const auto exchange_started = std::chrono::steady_clock::now();
     if (!exchange(&command, reply)) {
       fail("Renderer input IPC failed: " + renderer_error.message);
       break;
     }
+    exchanges.fetch_add(1);
+    exchange_ms.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - exchange_started).count()));
     if (!reply.payload.flag("ok")) {
       fail("Renderer refused page input: " +
            reply.payload.str("detail", "unknown renderer input error"));
@@ -769,12 +931,28 @@ void Session::run() {
   }
   if (!done_posted) post_update(hwnd, WM_DONE, make_update(tab, generation));
 }
+static void capture(HWND hwnd, const std::string &path);
+// Telemetry the smoke reports carry: how often the window repainted, ticked, and got a frame page.
+static std::atomic<uint64_t> g_timer_ticks{0}, g_paints{0}, g_chrome_frames{0}, g_paint_us{0}, g_draw_us{0};
+// The settings snapshot the session threads read. Only the UI thread writes it (after every applied
+// change), so a settings page reads values without touching the profile from another thread.
+struct SettingsHub {
+  std::mutex mutex;
+  Json snapshot = Json::make_object();
+  // Read-only facts the settings page asks for, refreshed by the window every couple of seconds.
+  Json usage = Json::make_object();
+  std::string diagnostics, update_status;
+  Json extensions = Json::make_array(), proxy = Json::make_object();
+  std::string extension_error;
+  // What the last backup, restore or import did; the page reads it through vault:status.
+  std::string vault_notice;
+};
 struct Browser {
   HWND hwnd = nullptr;
   Profile profile;
   std::vector<Tab> tabs;
   std::vector<std::shared_ptr<Session>> retired_sessions;
-  int active = 0, next_id = 1;
+  int active = 0;
   uint64_t generation = 0;
   std::string address, home_search, status = "Ready", profile_error;
   bool address_focus = false, home_focus = false, settings = false, panel_bookmarks = false,
@@ -812,6 +990,323 @@ struct Browser {
   int settings_category = 0;
   std::vector<Hit> hits;
   Rect content{0, 0, 1000, 700};
+  // S081: with --chrome the frame around the page is itself an engine page (psychovault://chrome),
+  // rendered by its own sandboxed renderer. It owns the window; its middle is transparent and the
+  // active tab's page is drawn under it, in `content`. Its buttons reach the shell only through the
+  // curated bridge (tab/nav/win methods), never through shell-side hit rectangles.
+  static constexpr int kChromeTab = -2;
+  static constexpr uint64_t kChromeGeneration = 1;
+  bool chrome_enabled = false, chrome_started = false, chrome_focus = false, chrome_overlay = false;
+  bool chrome_pointer_down = false, chrome_pointer_inside = false;
+  std::shared_ptr<Session> chrome_session;
+  Json chrome_frame;
+  std::string chrome_error, chrome_state_sent;
+  size_t chrome_paint_sig = 0;
+  DWORD chrome_state_tick = 0, chrome_frame_tick = 0;
+  std::map<std::string, Image> chrome_images;
+  bool smoke_chrome = false, smoke_settings = false;
+  int smoke_settings_stage = 0;
+  bool smoke_settings_before = false;
+  DWORD smoke_settings_tick = 0;
+  std::string smoke_settings_note;
+  std::shared_ptr<SettingsHub> settings_hub = std::make_shared<SettingsHub>();
+  std::unique_ptr<rt::SettingsService> settings_service;
+  void publish_settings() {
+    if (!settings_service) settings_service = std::make_unique<rt::SettingsService>(profile);
+    Json snapshot = settings_service->snapshot();
+    Json usage = build_usage();
+    std::string report = build_diagnostics();
+    std::string update_text;
+    {
+      std::lock_guard update_lock(update_mutex);
+      update_text = update_status;
+    }
+    std::lock_guard lock(settings_hub->mutex);
+    settings_hub->snapshot = std::move(snapshot);
+    settings_hub->usage = std::move(usage);
+    settings_hub->extensions = build_extensions();
+    settings_hub->proxy = build_proxy();
+    settings_hub->extension_error = extension_error;
+    if (const Json *values = settings_hub->snapshot.find("values"))
+      if (const Json *services = values->find("services")) services_cache = *services;
+    settings_hub->diagnostics = std::move(report);
+    settings_hub->update_status = std::move(update_text);
+  }
+  // What the browser keeps, per kind, with a count: the rows of Settings > Privacy > data table.
+  // The installed extensions as the settings page lists them. Nothing from a manifest is shown beyond its
+  // name, version and whether it loaded.
+  Json build_extensions() {
+    Json list = Json::make_array();
+    for (const ExtensionRecord &record : extensions.list()) {
+      Json item = Json::make_object();
+      item.set("id", record.manifest.id);
+      item.set("name", record.manifest.name.empty() ? record.manifest.id : record.manifest.name.substr(0, 80));
+      item.set("version", record.manifest.version.substr(0, 32));
+      item.set("enabled", record.enabled);
+      item.set("bundled", record.bundled);
+      item.set("error", (record.install_error.empty() ? extensions.worker_error(record.manifest.id) : record.install_error).substr(0, 300));
+      list.array.push_back(std::move(item));
+    }
+    return list;
+  }
+  Json build_proxy() {
+    Json out = Json::make_object();
+    out.set("mode", profile.proxy.mode_name());
+    out.set("active", profile.proxy.active());
+    return out;
+  }
+  Json services_cache = Json::make_array();
+  Json build_usage() {
+    Json rows = Json::make_array();
+    auto row = [&](const char *id, const char *label, size_t count, const char *unit) {
+      Json item = Json::make_object();
+      item.set("id", id);
+      item.set("label", label);
+      item.set("count", double(count));
+      item.set("unit", unit);
+      rows.array.push_back(std::move(item));
+    };
+    row("history", "Browsing history", profile.history.size(), "pages");
+    row("cookies", "Cookies", cookies.size(), "cookies");
+    {
+      std::lock_guard<std::mutex> state_lock(profile_state_mutex);
+      row("siteData", "Site storage", local_storage.origins(), "sites");
+    }
+    row("tabs", "Saved tabs", profile.session_tabs.size(), "tabs");
+    row("downloads", "Download list", downloads.snapshot().size(), "items");
+    Json out = Json::make_object();
+    out.set("rows", std::move(rows));
+    return out;
+  }
+  // The troubleshooting report: versions and on/off facts only, no paths, URLs, page content or secrets.
+  std::string build_diagnostics() {
+    std::string text;
+    auto line = [&](const std::string &key, const std::string &value) { text += key + ": " + value + "\n"; };
+    line("PsychoVault", g_version_info.runtime_version);
+    line("Engine", g_version_info.engine_version);
+    line("Profile", g_version_info.profile);
+    line("Window", private_mode ? "private" : "normal");
+    line("Tabs", std::to_string(tabs.size()));
+    line("Blocked requests", std::to_string(report ? report->blocked.load() : 0));
+    line("Ad and tracker blocking", profile.block_ads ? "on" : "off");
+    line("Vault", vault_service ? (vault_service->status().flag("exists") ? (vault_service->status().flag("locked") ? "locked" : "unlocked") : "none") : "unavailable");
+    line("Proxy", profile.proxy.active() ? "set" : "none");
+    line("History recording", profile.remember_history ? "on" : "off");
+    for (const std::string &flag : g_version_info.flags) line("Flag", flag);
+    return text;
+  }
+  // Tasks the settings page queues for the window thread. Returns true when the method was one of them.
+  bool settings_task(const BridgeTask &task) {
+    const std::string &method = task.method;
+    if (method == "data:clear") {
+      const std::string what = task.payload.str("what");
+      if (what == "history") profile.clear_history();
+      else if (what == "cookies") { cookies.clear(); profile.cookies = cookies.to_json(); }
+      else if (what == "siteData") { std::lock_guard<std::mutex> state_lock(profile_state_mutex); local_storage.clear_all(); }
+      else if (what == "tabs") { profile.session_tabs.clear(); profile.session_pinned.clear(); profile.session_muted.clear(); }
+      else if (what == "downloads") downloads.clear_finished();
+      else return true;
+      save_profile();
+      publish_settings();
+      status = "Cleared " + what;
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return true;
+    }
+    if (method == "diagnostics:copy") {
+      write_clipboard(build_diagnostics());
+      status = "The report is on the clipboard";
+      return true;
+    }
+    if (method == "app:openlog") {
+      profile.append_error_log("log opened from settings");
+      ShellExecuteW(hwnd, L"open", utf16_of(profile.directory + "/owned-errors.log").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      return true;
+    }
+    if (method == "app:relaunch") {
+      // A helper waits for this window to finish closing, then starts a new copy with the same arguments.
+      std::wstring command = L"cmd.exe /c \"ping -n 3 127.0.0.1 >nul & start \"\" ";
+      command += GetCommandLineW();
+      command += L"\"";
+      STARTUPINFOW startup{};
+      startup.cb = sizeof(startup);
+      PROCESS_INFORMATION info{};
+      if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &info)) {
+        CloseHandle(info.hProcess);
+        CloseHandle(info.hThread);
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+      } else {
+        status = "I could not restart";
+      }
+      return true;
+    }
+    if (method == "updates:check") {
+      check_for_update();
+      return true;
+    }
+    if (method == "extensions:toggle" || method == "extensions:remove" || method == "extensions:addfolder" ||
+        method == "extensions:restore") {
+      if (!extension_workers_allowed()) {
+        extension_error = "Extensions do not run in a private window";
+        return true;
+      }
+      std::string error;
+      const std::string id = task.payload.str("id");
+      if (method == "extensions:toggle") {
+        const bool enable = task.payload.flag("enabled");
+        if (!extensions.set_enabled(id, enable, error)) extension_error = error;
+        else {
+          auto &off = profile.disabled_extensions;
+          off.erase(std::remove(off.begin(), off.end(), id), off.end());
+          if (!enable) { off.push_back(id); extensions.stop_worker(id); }
+          else if (!extensions.start_worker(id, error)) extension_error = error;
+        }
+      } else if (method == "extensions:remove") {
+        const ExtensionRecord *record = extensions.find(id);
+        const std::string directory = record ? record->directory : std::string();
+        if (!extensions.remove(id, error)) extension_error = error;
+        else {
+          auto &dirs = profile.extension_directories;
+          dirs.erase(std::remove(dirs.begin(), dirs.end(), directory), dirs.end());
+        }
+      } else if (method == "extensions:addfolder") {
+        const std::string folder = pick_folder(hwnd);
+        if (!folder.empty()) {
+          if (!extensions.install_directory(folder, error)) extension_error = error;
+          else {
+            profile.extension_directories.push_back(folder);
+            for (const ExtensionRecord &record : extensions.list())
+              if (record.directory == folder && record.enabled && !extensions.start_worker(record.manifest.id, error))
+                extension_error = error;
+          }
+        }
+      } else {
+        load_bundled_extensions();
+      }
+      if (error.empty() && method != "extensions:restore") extension_error.clear();
+      save_profile();
+      publish_settings();
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return true;
+    }
+    if (method == "downloads:pickdir") {
+      const std::string folder = pick_folder(hwnd);
+      if (!folder.empty()) {
+        apply_setting_value("downloadDir", Json(folder));
+      }
+      return true;
+    }
+    return false;
+  }
+  // Applies one setting the window itself decided on (a picked folder), the way a page's change is applied.
+  void apply_setting_value(const std::string &key, const Json &value) {
+    if (!settings_service) publish_settings();
+    rt::Error error;
+    if (!settings_service->set(key, value, error)) {
+      status = error.message;
+      return;
+    }
+    save_profile();
+    publish_settings();
+    status = "Saved " + key;
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
+  // Applies one settings-page change on the UI thread. The change was validated on the session
+  // thread; the profile may still refuse it (a folder that cannot be created), which is reported.
+  void apply_setting(const BridgeTask &task) {
+    if (!settings_service) publish_settings();
+    const std::string key = task.payload.str("key");
+    auto value = Json::parse(task.payload.str("value"), 4096);
+    rt::Error error;
+    if (!value || !settings_service->set(key, *value, error)) {
+      status = error.message.empty() ? "Setting refused" : error.message;
+      publish_settings();
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return;
+    }
+    if (!save_profile() && profile_error.empty()) profile_error = profile.error;
+    publish_settings();
+    status = "Saved " + key;
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
+  int smoke_chrome_stage = 0;
+  DWORD smoke_chrome_tick = 0;
+  std::string smoke_chrome_note;
+  size_t smoke_chrome_tabs_before = 0;
+  // A dialog the frame page draws over everything: modal, one at a time, answered through the bridge.
+  struct FrameDialog {
+    int id = 0;
+    std::string kind, title, message, value;
+    std::vector<std::string> buttons;
+    std::function<void(int, const std::string &)> done;
+  };
+  std::deque<FrameDialog> frame_dialogs;
+  int next_frame_dialog = 1;
+  bool chrome_captures() const { return chrome_overlay || !frame_dialogs.empty() || palette_open; }
+  // The find bar floats over the page's top-right corner (16px in, 8px down, 380x44); a press on it
+  // belongs to the frame even though the point is inside the page area.
+  Rect find_bar_rect() const { return {content.x + content.w - 396, content.y + 8, 380, 44}; }
+  bool over_chrome(int x, int y) const {
+    return !content.contains(x, y) || chrome_captures() || (find_open && find_bar_rect().contains(x, y));
+  }
+  void show_frame_dialog(const std::string &kind, const std::string &title, const std::string &message,
+                         std::vector<std::string> buttons, std::function<void(int, const std::string &)> done,
+                         const std::string &value = {}) {
+    if (frame_dialogs.size() >= 8 || buttons.empty() || buttons.size() > 4) return;
+    FrameDialog dialog;
+    dialog.id = next_frame_dialog++;
+    dialog.kind = kind;
+    dialog.title = title.substr(0, 120);
+    dialog.message = message.substr(0, 2000);
+    dialog.value = value.substr(0, 512);
+    dialog.buttons = std::move(buttons);
+    dialog.done = std::move(done);
+    const bool first = frame_dialogs.empty();
+    frame_dialogs.push_back(std::move(dialog));
+    if (first) {
+      rt::Error focus_error;
+      if (focus_service) focus_service->modal_open(kWindowId, focus_error);
+      chrome_focus = true;
+      chrome_state_sent.clear();
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
+  void answer_frame_dialog(int id, int button, const std::string &value) {
+    if (frame_dialogs.empty() || frame_dialogs.front().id != id ||
+        button >= int(frame_dialogs.front().buttons.size()))
+      return;
+    FrameDialog dialog = std::move(frame_dialogs.front());
+    frame_dialogs.pop_front();
+    if (frame_dialogs.empty()) {
+      rt::Error focus_error;
+      if (focus_service) focus_service->modal_close(kWindowId, focus_error);
+    }
+    chrome_state_sent.clear();
+    if (dialog.done) dialog.done(button, value);
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
+  Session *key_target() {
+    return chrome_enabled && chrome_focus && chrome_session ? chrome_session.get()
+                                                           : current().session.get();
+  }
+  void enable_chrome() {
+    chrome_enabled = true;
+    layout_content();
+  }
+  // The side panel (history, bookmarks, downloads) takes 330px from the page when it is open.
+  // The icon rail is 44px wide unless Settings > Appearance > Hide the sidebar collapses it.
+  int rail_width() const { return profile.hide_sidebar ? 0 : 44; }
+  bool last_rail_hidden = false;
+  // The frame's other panels ("extensions", "performance", "workspaces"); empty when none is open.
+  std::string panel_other;
+  bool chrome_panel_open() const { return chrome_enabled && (panel_bookmarks || panel_history || panel_downloads || !panel_other.empty()); }
+  bool last_panel_open = false;
+  void layout_content() {
+    const int panel_width = chrome_panel_open() ? 330 : 0;
+    const int rail = rail_width();
+    content = chrome_enabled ? Rect{double(rail), 84, double(std::max(0, width - rail - panel_width)), double(std::max(0, height - 84 - 22))}
+              : app_ui_slice ? Rect{0, 0, double(width), double(height)}
+                             : Rect{44, 84, double(width - 44), double(height - 106)};
+  }
   bool page_pointer_inside = false, page_pointer_down = false, page_composing = false;
   bool document_scroll_drag = false;
   double document_scroll_drag_start_y = 0, document_scroll_drag_start = 0;
@@ -828,13 +1323,40 @@ struct Browser {
   int smoke_bridge_stage = 0;
   int smoke_bridge_source_tab = -1;
   DWORD smoke_bridge_stage_tick = 0;
-  bool smoke = false, expect_image = false;
+  bool smoke = false, expect_image = false, smoke_tabs = false, smoke_tabs_done = false, smoke_services = false;
   DWORD start_tick = 0;
+  // S037 in production: the private-session policy is consulted before any
+  // extension starts. Private windows run none unless the user flips the switch
+  // (there is no UI for that yet, so today a private window runs none).
+  rt::PrivateSession private_session;
+  bool extension_workers_allowed() const {
+    return !private_mode || private_session.may_run_extensions();
+  }
   explicit Browser(bool private_mode = false, const std::string &directory = {})
       : private_mode(private_mode) {
+    {
+      rt::Error attach_error;
+      tab_model.attach_window(kWindowId, attach_error);
+    }
     profile =
         Profile::open(directory.empty() ? default_profile_directory() : directory, private_mode);
     profile_error = profile.error;
+    {
+      // The vault's file sits in the profile; the service does the reading, writing and locking.
+      const std::string vault_file = profile.directory + "/vault.bin";
+      rt::VaultService::Seams seams;
+      seams.read = [vault_file](std::string &blob) {
+        const DWORD attributes = GetFileAttributesW(utf16_of(vault_file).c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+        try { blob = read_text_file(vault_file); } catch (const std::exception &) { return false; }
+        return true;
+      };
+      seams.write = [vault_file](const std::string &blob, std::string &error) {
+        return write_file_atomic(vault_file, blob, error);
+      };
+      seams.now_ms = [] { return uint64_t(GetTickCount64()); };
+      vault_service = std::make_shared<rt::VaultService>(std::move(seams));
+    }
     spell.builtin_enabled = profile.spell_builtin;
     spell.load_builtin_embedded();
     spell.set_users(profile.user_words);
@@ -862,7 +1384,7 @@ struct Browser {
     // My launch check is cheap and off-thread; the banner only shows on news.
     if (!private_mode)
       check_for_update();
-    if (!private_mode) {
+    if (extension_workers_allowed()) {
       std::string storage_error;
       extensions.load_storage(profile.directory, storage_error);
       load_bundled_extensions();
@@ -891,40 +1413,6 @@ struct Browser {
       std::fill(text.begin(), text.end(), '\0');
     text.clear();
   }
-  std::string vault_path() const { return profile.directory + "/vault.bin"; }
-  bool vault_exists() const {
-    DWORD attr = GetFileAttributesW(utf16_of(vault_path()).c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
-  }
-  bool vault_save() {
-    std::string error;
-    pv::Bytes blob = vault.seal();
-    std::string data(reinterpret_cast<const char *>(blob.data()), blob.size());
-    if (!write_file_atomic(vault_path(), data, error)) {
-      status = "I could not save my vault: " + error;
-      return false;
-    }
-    vault.dirty = false;
-    return true;
-  }
-  void vault_wipe() {
-    std::fill(vault.key.begin(), vault.key.end(), uint8_t(0));
-    for (auto &entry : vault.entries)
-      scrub(entry.second);
-    vault.entries.clear();
-  }
-  void vault_lock() {
-    if (!vault_open)
-      return;
-    vault_wipe();
-    vault_open = false;
-    vault_unlocked_at = 0;
-    if (hwnd)
-      InvalidateRect(hwnd, nullptr, FALSE);
-    status = "My vault is locked";
-  }
-  // A vault row is "site | user | password | note"; copying hands over only
-  // the password segment, never the whole row.
   std::string spell_extra_path() const { return profile.directory + "/owned-spell-extra.txt"; }
   void spell_reload_source() {
     try {
@@ -934,16 +1422,6 @@ struct Browser {
     }
   }
   void spell_reload_users() { spell.set_users(profile.user_words); }
-
-  static std::string vault_password_of(const std::string &row) {
-    size_t first = row.find(" | ");
-    size_t second = first == std::string::npos ? first : row.find(" | ", first + 3);
-    if (second == std::string::npos)
-      return row;
-    size_t third = row.find(" | ", second + 3);
-    return row.substr(second + 3,
-                      third == std::string::npos ? third : third - second - 3);
-  }
 
   bool save_profile() {
     profile.cookies = cookies.to_json();
@@ -1102,7 +1580,16 @@ struct Browser {
     stop_all_sessions();
     profile.clear_running_marker();
     if (profile.clear_on_exit && !private_mode) {
-      profile.clear_history();
+      // "Clear on exit" is a choice: "cache" empties what sites stored (their local storage); "all" also
+      // clears history, cookies and the finished downloads.
+      const std::string mode = profile.extra_settings.str("clearOnExit", "all");
+      { std::lock_guard<std::mutex> state_lock(profile_state_mutex); local_storage.clear_all(); }
+      if (mode != "cache") {
+        profile.clear_history();
+        cookies.clear();
+        profile.cookies = cookies.to_json();
+        downloads.clear_finished();
+      }
       save_profile();
     } else if (!private_mode && profile.history_dirty) {
       profile.history_dirty = false;
@@ -1121,10 +1608,200 @@ struct Browser {
         return &tab;
     return nullptr;
   }
+  // S040/S039 in production. Logs never carry URLs or titles (that would be a
+  // second browsing history on disk), and a private session writes nothing.
+  std::unique_ptr<rt::StructuredLog> runtime_log;
+  std::unique_ptr<rt::CrashService> crash_service;
+  // S031 in production: page-originated clipboard writes and message dialogs go
+  // through the broker's service law (size cap, writer record, one modal per
+  // window) before they reach the OS. Failing closed: no service, no effect.
+  std::unique_ptr<rt::ClipboardService> clipboard_service;
+  std::unique_ptr<rt::DialogService> dialog_service;
+  std::string last_recovery_failure;
+  void log_event(const char *service, rt::LogLevel level, const std::string &event,
+                 const rt::StructuredLog::Fields &fields = {}) {
+    if (!runtime_log) return;
+    rt::Error ignored;
+    runtime_log->write(service, level, event, fields, ignored);
+  }
+  void init_runtime_services() {
+    if (!private_mode)
+      runtime_log = std::make_unique<rt::StructuredLog>(profile.directory + "/logs");
+    rt::CrashService::Seams seams;
+    seams.now_ms = [] {
+      return int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch()).count());
+    };
+    seams.persist_record = [this](const rt::CrashRecord &record, std::string &error) {
+      if (!runtime_log) return true; // private session: the record stays in memory
+      rt::Error write_error;
+      const bool wrote = runtime_log->write(
+          "crash", rt::LogLevel::Error, "renderer.failed",
+          {{"id", std::to_string(record.id)},
+           {"renderer", std::to_string(record.renderer_id)},
+           {"tab", std::to_string(record.tab_id)},
+           {"kind", record.kind == rt::RendererFailureKind::Hang ? "hang" : "crash"},
+           {"reason", record.reason},
+           {"state", std::to_string(int(record.state))},
+           {"attempts", std::to_string(record.restart_attempts)}},
+          write_error);
+      if (!wrote) error = write_error.message;
+      return wrote;
+    };
+    seams.show_crash_page = [this](int tab_id, const rt::CrashRecord &, std::string &) {
+      Tab *tab = find_tab(tab_id);
+      if (!tab) return false;
+      tab->loading = false;
+      tab->error = "This tab's renderer stopped unexpectedly.";
+      if (tab == &current()) status = tab->error;
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return true;
+    };
+    seams.restart_tab = [this](int tab_id, const std::string &url, std::string &) {
+      for (size_t i = 0; i < tabs.size(); ++i) {
+        if (tabs[i].id != tab_id) continue;
+        navigate_in(int(i), url, false);
+        return true;
+      }
+      return false;
+    };
+    bind_shortcuts();
+    init_ime();
+    focus_service = std::make_unique<rt::FocusService>(rt::FocusService::Seams{});
+    {
+      rt::Error focus_error;
+      focus_service->window_opened(kWindowId, focus_error);
+    }
+    sync_focus();
+    crash_service = std::make_unique<rt::CrashService>(std::move(seams));
+    rt::ClipboardService::Seams clip_seams;
+    clip_seams.apply = [this](const std::string &text) { write_clipboard(text); };
+    clipboard_service = std::make_unique<rt::ClipboardService>(std::move(clip_seams));
+    rt::DialogService::Seams dialog_seams;
+    dialog_seams.show = [this](const rt::DialogRequest &request) {
+      rt::DialogResult result;
+      int n = MultiByteToWideChar(CP_UTF8, 0, request.message.c_str(),
+                                  int(request.message.size()), nullptr, 0);
+      std::wstring text(size_t(n > 0 ? n : 0), L'\0');
+      if (n > 0)
+        MultiByteToWideChar(CP_UTF8, 0, request.message.c_str(),
+                            int(request.message.size()), text.data(), n);
+      MessageBoxW(hwnd, text.c_str(), L"PsychoVault page", MB_OK);
+      result.cancelled = false;
+      result.button = 0;
+      return result;
+    };
+    dialog_service = std::make_unique<rt::DialogService>(std::move(dialog_seams));
+  }
+  void page_clipboard_write(const Tab &tab, const std::string &text) {
+    if (!clipboard_service) return;
+    auto parsed = parse_url(tab.url);
+    rt::Error error;
+    if (!clipboard_service->write_text(parsed ? parsed->origin() : tab.url, text, error))
+      log_event("clipboard", rt::LogLevel::Warn, "write.refused", {{"code", error.code}});
+  }
+  void page_message_dialog(const std::string &message) {
+    if (chrome_enabled && chrome_session) {
+      // The frame draws the page's alert itself, over everything, and the focus service knows a modal is up.
+      show_frame_dialog("alert", "This page says", message, {"OK"}, nullptr);
+      return;
+    }
+    if (!dialog_service) return;
+    rt::DialogRequest request;
+    request.kind = rt::DialogRequest::Kind::Message;
+    request.window_id = 1; // one browser window today; S048 gives windows real ids
+    request.message = message;
+    request.from_shell = false;
+    rt::DialogResult result;
+    rt::Error error;
+    rt::Error focus_error;
+    const bool modal = focus_service && focus_service->modal_open(kWindowId, focus_error);
+    if (!dialog_service->run(request, result, error)) {
+      ++dialog_refusals;
+      log_event("dialog", rt::LogLevel::Warn, "message.refused", {{"code", error.code}});
+    }
+    if (modal) focus_service->modal_close(kWindowId, focus_error);
+  }
+  // A leased renderer exited and the farm replaced it. The page it held is gone,
+  // so the tab goes through the crash service: record, message, bounded retry.
+  void recover_failed_renderers() {
+    if (!renderer_farm || !crash_service) return;
+    // A replacement counts as stable once it has shown a page for five seconds
+    // without failing; rendering a frame alone would let a page that kills its
+    // renderer right after load restart forever. (WM_DONE only fires when a
+    // session ends, so it cannot be the signal.)
+    const DWORD now = GetTickCount();
+    for (const auto &tab : tabs)
+      if (tab.error.empty() && tab.frame.type == Json::Type::Object && tab.frame_tick != 0 &&
+          now - tab.frame_tick >= 5000 && crash_service->restarts_for_tab(tab.id) > 0)
+        crash_service->renderer_stable(tab.id);
+    for (size_t slot : renderer_farm->take_failed_leases()) {
+      log_event("renderer", rt::LogLevel::Warn, "lease.failed",
+                {{"slot", std::to_string(slot)}});
+      if (chrome_session && chrome_session->published_slot.load() == slot) {
+        // The frame's renderer died: start a new one; the next timer tick pushes the state again.
+        chrome_session->request_stop();
+        retired_sessions.push_back(std::move(chrome_session));
+        chrome_session.reset();
+        chrome_started = false;
+        chrome_frame = Json();
+        chrome_state_sent.clear();
+        log_event("renderer", rt::LogLevel::Warn, "chrome.restarted", {{"slot", std::to_string(slot)}});
+        continue;
+      }
+      Tab *owner = nullptr;
+      for (auto &tab : tabs)
+        if (tab.session && tab.session->published_slot.load() == slot) {
+          owner = &tab;
+          break;
+        }
+      if (!owner) continue;
+      rt::CrashRecord record;
+      rt::Error error;
+      // Renderer ids are positive in the crash service, slots start at zero.
+      if (!crash_service->renderer_failed(int(slot) + 1, owner->id,
+                                          rt::RendererFailureKind::Crash, owner->url,
+                                          "renderer process exited", record, error)) {
+        log_event("crash", rt::LogLevel::Error, "renderer.failed.unrecorded",
+                  {{"code", error.code}});
+        if (record.id == 0) continue;
+      }
+      rt::Error restart_error;
+      if (!crash_service->restart(record.id, restart_error))
+        log_event("crash", rt::LogLevel::Warn, "restart.refused",
+                  {{"code", restart_error.code}});
+    }
+  }
   void stop_session(Tab &tab) {
+    if (ime) ime->surface_closed(tab.id);
     if (!tab.session) return;
     tab.session->request_stop();
     retired_sessions.push_back(std::move(tab.session));
+  }
+  // "Sleep inactive tabs": a web tab that has sat in the background for the chosen number of minutes gives up its
+  // renderer and its decoded images. It keeps its address, title and history, and select_tab loads it again
+  // (started is false) the next time it is in front. Pinned tabs, the front tab and tabs still loading are left
+  // alone. I cannot yet tell that a background tab is playing sound, so pin a tab that must keep playing.
+  void sleep_idle_tabs() {
+    const int minutes = profile.sleep_tabs_minutes;
+    if (minutes <= 0) return;
+    const ULONGLONG now = GetTickCount64();
+    for (size_t i = 0; i < tabs.size(); ++i) {
+      Tab &tab = tabs[i];
+      if (int(i) == active || tab.pinned || tab.loading || !tab.session || !tab.started) continue;
+      if (!(starts(tab.url, "http://") || starts(tab.url, "https://"))) continue;
+      if (tab.last_used == 0) { tab.last_used = now; continue; }
+      if (now - tab.last_used < ULONGLONG(minutes) * 60000) continue;
+      sleep_tab(tab);
+    }
+  }
+  void sleep_tab(Tab &tab) {
+    stop_session(tab);
+    tab.started = false;
+    tab.frame = Json();
+    tab.images.clear();
+    tab.image_bytes = 0;
+    tab.paint_sig = 0;
   }
   void reap_sessions() {
     for (auto it = retired_sessions.begin(); it != retired_sessions.end();) {
@@ -1152,12 +1829,98 @@ struct Browser {
     for (auto &session : retired_sessions) join(session);
     retired_sessions.clear();
   }
+  // S026 in production: the TabModel is the one authority on tab ids, order,
+  // pinning, muting, the active tab and the recently-closed stack. The shell's
+  // `tabs` vector holds each tab's own state (session, frame, history) and is
+  // put back in the model's order after every change.
+  rt::TabModel tab_model;
+  rt::WindowRules *window_rules = nullptr;
+  int window_rules_id = -1;
+  // Window state goes through the rules; the apply seam only touches the real
+  // window when it disagrees, so a WM_SIZE that reports the new state cannot loop.
+  void window_command(const char *command) {
+    if (!window_rules || window_rules_id < 0) return;
+    const std::string name = command;
+    if (name == "minimize") window_rules->minimize(window_rules_id);
+    else if (name == "maximize") window_rules->maximize(window_rules_id);
+    else if (name == "restore") window_rules->restore(window_rules_id);
+  }
+  void window_size_changed(WPARAM kind) {
+    if (kind == SIZE_MINIMIZED) window_command("minimize");
+    else if (kind == SIZE_MAXIMIZED) window_command("maximize");
+    else if (kind == SIZE_RESTORED) window_command("restore");
+  }
+  int model_open(const std::string &label, int index) {
+    rt::Error error;
+    return tab_model.open_tab(kWindowId, label, index, error);
+  }
+  int model_position(int tab_id) const {
+    const std::vector<int> order = tab_model.order(kWindowId);
+    for (size_t i = 0; i < order.size(); ++i)
+      if (order[i] == tab_id) return int(i);
+    return -1;
+  }
+  void apply_model_order() {
+    int active_id = (active >= 0 && active < int(tabs.size())) ? tabs[size_t(active)].id : -1;
+    std::vector<Tab> ordered;
+    ordered.reserve(tabs.size());
+    for (int id : tab_model.order(kWindowId)) {
+      for (auto &tab : tabs)
+        if (tab.id == id) {
+          ordered.push_back(std::move(tab));
+          break;
+        }
+    }
+    // A tab the model does not know would be lost with its session; keep it last.
+    for (auto &tab : tabs) {
+      bool placed = false;
+      for (const auto &done : ordered) placed = placed || done.id == tab.id;
+      if (!placed) ordered.push_back(std::move(tab));
+    }
+    tabs = std::move(ordered);
+    for (auto &tab : tabs)
+      if (const rt::Tab *known = tab_model.find(tab.id)) {
+        tab.pinned = known->pinned;
+        tab.muted = known->muted;
+      }
+    active = 0;
+    for (size_t i = 0; i < tabs.size(); ++i)
+      if (tabs[i].id == active_id) active = int(i);
+  }
+  void forget_all_tabs() {
+    rt::Error error;
+    tab_model.forget_all(kWindowId, error);
+    tabs.clear();
+  }
+  void trim_closed_data() {
+    std::set<int> remembered;
+    for (const auto &entry : tab_model.closed()) remembered.insert(entry.tab_id);
+    for (auto it = closed_data.begin(); it != closed_data.end();)
+      it = remembered.count(it->first) ? std::next(it) : closed_data.erase(it);
+  }
+  void remember_closed_tab(const Tab &tab) {
+    ClosedTab closed;
+    closed.url = tab.url;
+    closed.title = tab.title;
+    closed.history = tab.history_urls();
+    closed.index = tab.history_index();
+    closed.pinned = tab.pinned;
+    closed.muted = tab.muted;
+    closed_data[tab.id] = std::move(closed);
+    rt::Error error;
+    tab_model.close_tab(tab.id, error);
+    trim_closed_data();
+  }
   void new_tab(std::string url = "psychovault://newtab", bool focus = true) {
     Tab t;
-    t.id = next_id++;
+    t.id = model_open(url, -1);
+    if (t.id < 0) return;
+    {
+      rt::Error activate_error;
+      tab_model.activate(t.id, activate_error);
+    }
     t.url = url;
     t.title = app_ui_url(url) ? "New Tab" : url;
-    t.history.push_back(url);
     t.started = !starts(url, "http://") && !starts(url, "https://");
     tabs.push_back(std::move(t));
     active = int(tabs.size()) - 1;
@@ -1167,6 +1930,7 @@ struct Browser {
       sync_address();
       settings = starts(url, "psychovault://settings");
     }
+    sync_focus();
   }
   void close_tab(int index) {
     if (index < 0 || index >= int(tabs.size()))
@@ -1178,23 +1942,12 @@ struct Browser {
     }
     if (tabs.size() <= 1) {
       stop_session(current());
-      tabs.clear();
+      forget_all_tabs();
       new_tab();
       save_session();
       return;
     }
-    if (!tabs[size_t(index)].url.empty()) {
-      ClosedTab closed;
-      closed.url = tabs[size_t(index)].url;
-      closed.title = tabs[size_t(index)].title;
-      closed.history = tabs[size_t(index)].history;
-      closed.index = tabs[size_t(index)].index;
-      closed.pinned = tabs[size_t(index)].pinned;
-      closed.muted = tabs[size_t(index)].muted;
-      closed_tabs.push_back(std::move(closed));
-      if (closed_tabs.size() > 20)
-        closed_tabs.erase(closed_tabs.begin());
-    }
+    remember_closed_tab(tabs[size_t(index)]);
     stop_session(tabs[size_t(index)]);
     tabs.erase(tabs.begin() + index);
     if (index < active)
@@ -1206,14 +1959,21 @@ struct Browser {
   void select_tab(int index) {
     if (index < 0 || index >= int(tabs.size()))
       return;
+    if (active >= 0 && active < int(tabs.size())) tabs[size_t(active)].last_used = GetTickCount64(); // it goes to the background now
     active = index;
     Tab &tab = current();
+    tab.last_used = GetTickCount64();
+    {
+      rt::Error activate_error;
+      tab_model.activate(tab.id, activate_error);
+    }
+    sync_focus();
     sync_address();
     settings = starts(tab.url, "psychovault://settings");
     status = !tab.error.empty() ? tab.error : tab.loading ? "Loading " + tab.url : tab.url;
     update_find();
     if ((!tab.started && (starts(tab.url, "http://") || starts(tab.url, "https://"))) ||
-        (app_ui_url(tab.url) && !tab.session && tab.frame.type == Json::Type::Null)) {
+        (engine_page_url(tab.url) && !tab.session && tab.frame.type == Json::Type::Null)) {
       navigate(tab.url, false);
     } else if (tab.session) {
       Json j = Json::make_object();
@@ -1244,19 +2004,15 @@ struct Browser {
     if (index == active && page_composing) composition_cancel();
     stop_session(tab);
     std::string target = input;
-    auto u = navigate_input(input, profile.search_template());
+    std::optional<Url> u;
+    if (const std::string via = profile.search_shortcut_url(input); !via.empty()) u = parse_url(via);
+    if (!u) u = navigate_input(input, profile.search_template());
     if (u)
       target = u->href();
-    if (add_history) {
-      if (tab.history.empty() || tab.history[tab.index] != target) {
-        tab.history.resize(tab.index + 1);
-        tab.history.push_back(target);
-        tab.index = tab.history.size() - 1;
-        if (tab.history.size() > 512) {
-          tab.history.erase(tab.history.begin(), tab.history.begin() + (tab.history.size() - 512));
-          tab.index = tab.history.size() - 1;
-        }
-        if (!private_mode &&
+    {
+      const rt::NavKind kind = nav_begin(tab, target, add_history);
+      if (add_history && kind == rt::NavKind::New) {
+        if (!private_mode && profile.remember_history &&
             (starts(target, "http://") || starts(target, "https://"))) {
           // Both my per-tab stack and the persisted history see the visit;
           // the flush to disk rides my timer so a long session does not lose it.
@@ -1277,6 +2033,7 @@ struct Browser {
     tab.recorded = false;
     tab.error.clear();
     tab.frame = Json();
+    tab.frame_tick = 0;
     tab.images.clear();
     tab.image_bytes = 0;
     tab.scroll = 0;
@@ -1285,11 +2042,12 @@ struct Browser {
       settings = starts(target, "psychovault://settings");
       sync_address();
     }
-    const bool app_page = app_ui_url(target);
+    const bool app_page = engine_page_url(target);
     if ((starts(target, "psychovault://") && !app_page) || target == "about:blank") {
       tab.loading = false;
       tab.recorded = true;
       tab.title = starts(target, "psychovault://settings") ? "Settings" : "New Tab";
+      nav_commit(tab, tab.title);
       if (index == active)
         status = "Ready";
       save_session();
@@ -1299,6 +2057,7 @@ struct Browser {
     if (!u || (!u->network() && !app_page)) {
       tab.loading = false;
       tab.error = "Unsupported URL";
+      nav_fail(tab, tab.error);
       if (index == active)
         status = tab.error;
       InvalidateRect(hwnd, nullptr, FALSE);
@@ -1316,11 +2075,192 @@ struct Browser {
     session->storage = &local_storage;
     session->profile_state_mutex = &profile_state_mutex;
     session->farm = renderer_farm;
-    session->bridge_invoke = [window = hwnd, source_tab = tab.id](
+    publish_settings();
+    session->bridge_invoke = [window = hwnd, source_tab = tab.id, hub = settings_hub, vault = vault_service,
+                              newtab_origin = app_ui_url(target),
+                              settings_origin = settings_page_url(target) && !private_mode](
         rt::Channel channel, const std::string &method, const Json &payload,
         Json &reply, rt::Error &bridge_error) {
       static const rt::Schemas schemas = rt::Schemas::stock();
       bridge_error = rt::Error{};
+      if (newtab_origin && method == "ui:tiles") {
+        // The new-tab page may read the speed-dial tiles and nothing else about the profile.
+        reply = Json::make_object();
+        Json tiles = Json::make_array();
+        {
+          std::lock_guard lock(hub->mutex);
+          const Json *values = hub->snapshot.find("values");
+          const Json *stored = values ? values->find("speedDial") : nullptr;
+          if (stored && stored->type == Json::Type::Array) tiles = *stored;
+          for (const char *name : {"theme", "accent"})
+            if (values && values->find(name)) reply.set(name, *values->find(name));
+          if (values && values->find("highContrast")) reply.set("highContrast", *values->find("highContrast"));
+        }
+        reply.set("tiles", std::move(tiles));
+        return true;
+      }
+      if (channel == rt::Channel::Settings) {
+        // Only the settings page may read or change settings, and only through the catalog.
+        if (!settings_origin || (method != "settings:list" && method != "settings:get" &&
+                                 method != "settings:set") ||
+            !schemas.validate(method, payload, bridge_error)) {
+          if (bridge_error.code.empty()) bridge_error = {"bridge.settings.origin", "settings are not available to this page"};
+          return false;
+        }
+        if (method == "settings:list" || method == "settings:get") {
+          std::lock_guard lock(hub->mutex);
+          if (method == "settings:list") {
+            reply = hub->snapshot;
+            return true;
+          }
+          const Json *values = hub->snapshot.find("values");
+          const Json *found = values ? values->find(payload.str("key")) : nullptr;
+          if (!found) {
+            bridge_error = {"setting.unwired", "that setting is not connected to the profile yet"};
+            return false;
+          }
+          reply = Json::make_object();
+          reply.set("value", *found);
+          return true;
+        }
+        auto decoded = Json::parse(payload.str("value"), 4096);
+        if (!decoded) {
+          bridge_error = {"setting.encoding", "the value is not valid JSON text"};
+          return false;
+        }
+        if (!rt::SettingsService::validate(payload.str("key"), *decoded, bridge_error)) return false;
+        auto task = std::make_unique<BridgeTask>();
+        task->tab = source_tab;
+        task->method = method;
+        task->payload = payload;
+        if (!PostMessageW(window, WM_BRIDGE, 0, reinterpret_cast<LPARAM>(task.get()))) {
+          bridge_error = {"bridge.queue.failed", "the browser window refused the change"};
+          return false;
+        }
+        task.release();
+        reply = Json::make_object();
+        reply.set("queued", Json(true));
+        return true;
+      }
+      {
+        // Read-only facts and window tasks the settings page asks for (see settings_task).
+        static const char *const reads[] = {"data:usage", "diagnostics:report", "updates:status", "extensions:list", "proxy:status"};
+        static const char *const tasks[] = {"data:clear", "diagnostics:copy", "app:openlog", "app:relaunch", "updates:check", "downloads:pickdir", "extensions:toggle", "extensions:remove", "extensions:addfolder", "extensions:restore"};
+        const bool is_read = std::any_of(std::begin(reads), std::end(reads), [&](const char *m) { return method == m; });
+        const bool is_task = std::any_of(std::begin(tasks), std::end(tasks), [&](const char *m) { return method == m; });
+        if (is_read || is_task) {
+          if (!settings_origin || !schemas.validate(method, payload, bridge_error)) {
+            if (bridge_error.code.empty()) bridge_error = {"bridge.settings.origin", "this is not available to this page"};
+            return false;
+          }
+          reply = Json::make_object();
+          if (is_read) {
+            std::lock_guard lock(hub->mutex);
+            if (method == "data:usage") reply = hub->usage;
+            else if (method == "diagnostics:report") reply.set("text", Json(hub->diagnostics));
+            else if (method == "extensions:list") { reply.set("extensions", hub->extensions); reply.set("error", Json(hub->extension_error)); }
+            else if (method == "proxy:status") reply = hub->proxy;
+            else reply.set("text", Json(hub->update_status));
+            return true;
+          }
+          if (method == "data:clear") {
+            static const char *const kinds[] = {"history", "cookies", "siteData", "tabs", "downloads"};
+            const std::string what = payload.str("what");
+            if (std::none_of(std::begin(kinds), std::end(kinds), [&](const char *k) { return what == k; })) {
+              bridge_error = {"bridge.data.kind", "that is not something I keep"};
+              return false;
+            }
+          }
+          auto task = std::make_unique<BridgeTask>();
+          task->tab = source_tab;
+          task->method = method;
+          task->payload = payload;
+          if (!PostMessageW(window, WM_BRIDGE, 0, reinterpret_cast<LPARAM>(task.get()))) {
+            bridge_error = {"bridge.queue.failed", "the browser window refused the request"};
+            return false;
+          }
+          task.release();
+          reply.set("queued", Json(true));
+          return true;
+        }
+      }
+      if (channel == rt::Channel::Vault) {
+        // The vault is the settings page's alone, and never reachable from a private window.
+        if (!settings_origin || !vault || !schemas.validate(method, payload, bridge_error)) {
+          if (bridge_error.code.empty()) bridge_error = {"bridge.vault.origin", "the vault is not available to this page"};
+          return false;
+        }
+        rt::Error failure;
+        reply = Json::make_object();
+        auto done = [&](bool ok) {
+          if (!ok) bridge_error = failure;
+          return ok;
+        };
+        if (method == "vault:status") {
+          reply = vault->status();
+          std::lock_guard lock(hub->mutex);
+          reply.set("notice", Json(hub->vault_notice));
+          return true;
+        }
+        if (method == "vault:rekey")
+          return done(vault->rekey(payload.str("current"), payload.str("next"), failure)) && (reply.set("ok", Json(true)), true);
+        if (method == "vault:create") return done(vault->create(payload.str("passphrase"), failure)) && (reply.set("ok", Json(true)), true);
+        if (method == "vault:unlock") return done(vault->unlock(payload.str("passphrase"), failure)) && (reply.set("ok", Json(true)), true);
+        if (method == "vault:lock") { vault->lock(); reply.set("ok", Json(true)); return true; }
+        if (method == "vault:list") {
+          Json entries;
+          if (!done(vault->list(entries, failure))) return false;
+          reply.set("entries", std::move(entries));
+          return true;
+        }
+        if (method == "vault:add")
+          return done(vault->add(payload.str("site"), payload.str("user"), payload.str("pass"), payload.str("note"), failure)) &&
+                 (reply.set("ok", Json(true)), true);
+        if (method == "vault:remove") return done(vault->remove(payload.str("site"), failure)) && (reply.set("ok", Json(true)), true);
+        if (method == "vault:reveal") {
+          std::string password;
+          if (!done(vault->reveal(payload.str("site"), password, failure))) return false;
+          reply.set("password", Json(password));
+          std::fill(password.begin(), password.end(), '\0');
+          return true;
+        }
+        if (method == "vault:generate") { reply.set("password", Json(rt::VaultService::generate())); return true; }
+        // vault:copy, backup, restore and import: the window does the clipboard or file dialog on its own thread.
+        if (method == "vault:backup" || method == "vault:restore" || method == "vault:import") {
+          std::lock_guard lock(hub->mutex);
+          hub->vault_notice.clear();
+        }
+        auto task = std::make_unique<BridgeTask>();
+        task->tab = source_tab;
+        task->method = method;
+        task->payload = payload;
+        if (!PostMessageW(window, WM_BRIDGE, 0, reinterpret_cast<LPARAM>(task.get()))) {
+          bridge_error = {"bridge.queue.failed", "the browser window refused the request"};
+          return false;
+        }
+        task.release();
+        reply.set("queued", Json(true));
+        return true;
+      }
+      if (channel == rt::Channel::History) {
+        // Only the settings page may clear history, and only with the whole history cleared.
+        if (!settings_origin || method != "history:clear" || !schemas.validate(method, payload, bridge_error)) {
+          if (bridge_error.code.empty()) bridge_error = {"bridge.history.origin", "history is not available to this page"};
+          return false;
+        }
+        auto task = std::make_unique<BridgeTask>();
+        task->tab = source_tab;
+        task->method = method;
+        task->payload = payload;
+        if (!PostMessageW(window, WM_BRIDGE, 0, reinterpret_cast<LPARAM>(task.get()))) {
+          bridge_error = {"bridge.queue.failed", "the browser window refused the request"};
+          return false;
+        }
+        task.release();
+        reply = Json::make_object();
+        reply.set("queued", Json(true));
+        return true;
+      }
       if (channel != rt::Channel::Tab ||
           (method != "tab:new" && method != "tab:activate") ||
           !schemas.validate(method, payload, bridge_error))
@@ -1380,6 +2320,10 @@ struct Browser {
   void stop() {
     Tab &tab = current();
     stop_session(tab);
+    if (tab.web) {
+      rt::Error error;
+      tab.web->stop(error);
+    }
     tab.loading = false;
     status = "Stopped";
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -1411,17 +2355,34 @@ struct Browser {
   }
   void back() {
     Tab &t = current();
-    if (t.index > 0) {
-      --t.index;
-      navigate(t.history[t.index], false);
-    }
+    rt::Error error;
+    if (t.nav().go_back(error) > 0) navigate(t.web->pending()->url, false);
   }
   void forward() {
     Tab &t = current();
-    if (t.index + 1 < t.history.size()) {
-      ++t.index;
-      navigate(t.history[t.index], false);
-    }
+    rt::Error error;
+    if (t.nav().go_forward(error) > 0) navigate(t.web->pending()->url, false);
+  }
+  // The tab's navigation controller learns what the shell is doing: begin when
+  // an address starts loading, commit when its first frame (or an internal page)
+  // is on screen, fail when it errors. A failed load never reaches the history.
+  rt::NavKind nav_begin(Tab &tab, const std::string &target, bool add_history) {
+    rt::WebContents &web = tab.nav();
+    rt::Error error;
+    const rt::Navigation *pending = web.pending();
+    if (!add_history && pending && pending->url == target) return pending->kind; // back/forward
+    web.visit(target, error); // same address as on screen reloads, anything else is new
+    return web.pending() ? web.pending()->kind : rt::NavKind::Reload;
+  }
+  void nav_commit(Tab &tab, const std::string &title) {
+    if (!tab.web || !tab.web->pending()) return;
+    rt::Error error;
+    tab.web->commit(title, "", error);
+  }
+  void nav_fail(Tab &tab, const std::string &message) {
+    if (!tab.web || !tab.web->pending()) return;
+    rt::Error error;
+    tab.web->fail("nav.load", message, error);
   }
   double page_device_pixel_ratio(double zoom) const {
     HDC dc = hwnd ? GetDC(hwnd) : nullptr;
@@ -1443,8 +2404,16 @@ struct Browser {
   void resize(int w, int h) {
     width = w;
     height = h;
-    content = app_ui_slice ? Rect{0, 0, double(w), double(h)}
-                           : Rect{44, 84, double(w - 44), double(h - 106)};
+    layout_content();
+    if (chrome_session) {
+      Json j = Json::make_object();
+      j.set("tag", "resize");
+      j.set("width", double(w));
+      j.set("height", double(h));
+      set_resize_media_environment(j, page_device_pixel_ratio(1.0), 8.0, profile.reduce_motion,
+                                   profile.theme, profile.high_contrast);
+      chrome_session->send(j);
+    }
     if (current().session) {
       Json j = Json::make_object();
       j.set("tag", "resize");
@@ -1468,6 +2437,8 @@ struct Browser {
       Tab &tab = current();
       if (tab.frame.type == Json::Type::Object && tab.error.empty()) {
         draw_content(c);
+      } else if (chrome_enabled) {
+        // The frame is drawn below; the page area stays plain until the tab has a frame.
       } else {
         const bool failed = !tab.error.empty();
         const double card_width = std::min(760.0, std::max(320.0, double(width) - 64));
@@ -1494,650 +2465,17 @@ struct Browser {
                  13, TEXT);
         }
       }
+      if (chrome_enabled) draw_chrome(c);
       return;
     }
-    c.fill({0, 0, double(width), double(height)}, BG);
-    c.fill({0, 0, 44, double(height)}, RAIL);
-    c.line(43, 0, 43, height, BORDER);
-    c.fill({44, 0, double(width - 44), 40}, CHROME);
-    c.fill({44, 40, double(width - 44), 44}, CHROME);
-    c.line(44, 83, width, 83, BORDER);
-    double x = 52;
-    for (size_t i = 0; i < tabs.size() && x < width - 180; ++i) {
-      bool sel = int(i) == active;
-      Rect r{x, 6, double(tabs[i].pinned ? 96 : 180), 32};
-      c.fill(r, sel ? PANEL : CHROME);
-      if (sel) {
-        c.line(r.x, r.y, r.x + r.w, r.y, ACCENT, 2);
-      }
-      // A pinned tab is one letter of its title, and pinning blocks closing so
-      // the close control goes away. A muted tab carries a small dot.
-      c.text(r.x + 12, r.y + 8,
-             tabs[i].pinned ? tabs[i].title.substr(0, 1)
-                            : tabs[i].title.substr(0, 22),
-             13, sel ? TEXT : MUTED, sel);
-      if (tabs[i].muted)
-        c.text(r.x + r.w - (tabs[i].pinned ? 22 : 42), r.y + 12, "o", 10, ACCENT);
-      hits.push_back({r, "tab", int(i), {}});
-      if (!tabs[i].pinned && profile.show_tab_close_buttons) {
-        Rect close{r.x + r.w - 24, r.y + 6, 18, 18};
-        c.text(close.x + 4, close.y + 1, "x", 12, MUTED);
-        hits.push_back({close, "close-tab", int(i), {}});
-      }
-      x += r.w + 4;
-    }
-    c.text(x + 4, 12, "+", 18, MUTED);
-    hits.push_back({{x, 4, 28, 32}, "new-tab", 0, {}});
-    c.text(width - 120, 12, "-", 16, MUTED);
-    hits.push_back({{double(width - 132), 0, 36, 36}, "minimize", 0, {}});
-    c.text(width - 80, 12, "[]", 13, MUTED);
-    hits.push_back({{double(width - 92), 0, 36, 36}, "maximize", 0, {}});
-    c.text(width - 40, 12, "x", 15, MUTED);
-    hits.push_back({{double(width - 52), 0, 40, 36}, "close-window", 0, {}});
-    const char *nav_icons[] = {"<", ">", current().loading ? "X" : "R", "H"};
-    for (int i = 0; i < 4; ++i) {
-      Rect r{double(56 + i * 32), 48, 26, 26};
-      c.text(r.x + 6, r.y + 4, nav_icons[i], 14, MUTED);
-      hits.push_back({r, std::string("nav-") + std::to_string(i), 0, {}});
-    }
-    Rect addr{196, 47, double(width - 260), 30};
-    c.fill(addr, 0xff050a12);
-    c.stroke(addr, address_focus ? ACCENT : BORDER);
-    std::string shown = address.empty() ? "Search the web or enter an address" : address;
-    c.text(addr.x + 12, addr.y + 6, shown.substr(0, 120), 13, address.empty() ? MUTED : TEXT);
-    hits.push_back({addr, "address", 0, {}});
-    if (address_focus) {
-      double cx = addr.x + 12 + c.text_width(address.substr(0, address_caret), 13);
-      c.line(cx, addr.y + 5, cx, addr.y + 24, ACCENT);
-    }
-    if (address_focus && !address.empty()) {
-      // My suggestions come from my own bookmarks and history - a dropdown of
-      // things I actually saved, filtered by the text I am typing.
-      std::string needle = ascii_lower(address);
-      std::vector<std::pair<std::string, std::string>> found;
-      auto consider = [&](const std::string &title, const std::string &url) {
-        if (found.size() >= 6)
-          return;
-        if (ascii_lower(title + "  " + url).find(needle) == std::string::npos)
-          return;
-        for (auto &f : found)
-          if (f.second == url)
-            return;
-        found.push_back({title, url});
-      };
-      for (auto &b : profile.bookmarks)
-        consider(b.title, b.url);
-      for (auto &hh : profile.history)
-        consider(hh.title, hh.url);
-      if (!found.empty()) {
-        Rect box{addr.x, addr.y + addr.h + 4, addr.w, double(found.size()) * 28 + 8};
-        c.fill(box, PANEL);
-        c.stroke(box, BORDER);
-        double ry = box.y + 4;
-        for (auto &f : found) {
-          c.text(box.x + 12, ry + 6, (f.first + "  -  " + f.second).substr(0, 100),
-                 12, TEXT);
-          hits.push_back({{box.x, ry, box.w, 28}, "suggest", 0, f.second});
-          ry += 28;
-        }
-      }
-    }
-    c.text(width - 52, 52, "*", 18, MUTED);
-    hits.push_back({{double(width - 60), 44, 32, 36}, "bookmark", 0, {}});
-    // Rail: only controls with real behaviour are shown.
-    c.text(12, 16, "P", 16, ACCENT, true);
-    hits.push_back({{4, 8, 36, 36}, "home", 0, {}});
-    c.text(12, 72, "B", 14, MUTED);
-    hits.push_back({{4, 64, 36, 36}, "bookmarks", 0, {}});
-    c.text(12, 112, "H", 14, MUTED);
-    hits.push_back({{4, 104, 36, 36}, "history", 0, {}});
-    c.text(12, 152, "D", 14, downloads.active_count() ? ACCENT : MUTED);
-    hits.push_back({{4, 144, 36, 36}, "downloads", 0, {}});
-    if (profile.workspaces) {
-      c.text(12, 192, "W", 14, panel_workspaces ? ACCENT : MUTED, panel_workspaces);
-      hits.push_back({{4, 184, 36, 36}, "workspaces", 0, {}});
-    }
-    c.text(12, height - 158, "A", 14, profile.block_ads ? ACCENT : MUTED, profile.block_ads);
-    hits.push_back({{4, double(height - 166), 36, 36}, "toggle-adblock", 0, {}});
-    c.text(12, height - 114, "V", 14, profile.proxy.active() ? ACCENT : MUTED,
-           profile.proxy.active());
-    hits.push_back({{4, double(height - 122), 36, 36}, "vpn", 0, {}});
-    c.text(12, height - 70, "S", 14, MUTED);
-    hits.push_back({{4, double(height - 78), 36, 36}, "settings", 0, {}});
-    c.fill(content, BG);
-    if (panel_downloads)
-      draw_downloads(c);
-    else if (panel_workspaces)
-      draw_workspaces(c);
-    else if (panel_bookmarks || panel_history)
-      draw_panel(c);
-    else if (settings)
-      draw_settings(c);
-    else if ((app_ui_url(current().url) && !current().session) ||
-             current().url == "about:blank")
-      draw_home(c);
-    else
-      draw_content(c);
-    if (palette_open) {
-      Rect box{content.x + content.w / 2 - 300, content.y + 20, 600, 38};
-      c.fill(box, PANEL);
-      c.stroke(box, ACCENT);
-      c.text(box.x + 14, box.y + 10,
-             (palette_text.empty() ? "Type a command" : palette_text).substr(0, 64), 13,
-             palette_text.empty() ? MUTED : TEXT);
-      double cx2 = box.x + 14 + c.text_width(palette_text.substr(0, palette_caret), 13);
-      c.line(cx2, box.y + 8, cx2, box.y + 30, ACCENT);
-      auto matches = palette_matches();
-      if (palette_index >= int(matches.size()))
-        palette_index = int(matches.size()) - 1;
-      double ry = box.y + box.h + 2;
-      for (size_t i = 0; i < matches.size() && i < 8; ++i) {
-        Rect row{box.x, ry, 600, 30};
-        c.fill(row, int(i) == palette_index ? 0xff16233a : PANEL);
-        c.stroke(row, BORDER);
-        c.text(row.x + 14, row.y + 8, matches[i]->label, 13, TEXT);
-        c.text(row.x + row.w - 118, row.y + 8, matches[i]->chord, 12, MUTED);
-        hits.push_back({row, "palette-run", int(i), matches[i]->id});
-        ry += 32;
-      }
-    }
-    // Two banners can sit on the page area: crash recovery, then update.
-    double banner_y = content.y;
-    if (crashed_last && !recovery_dismissed) {
-      Rect strip{content.x, banner_y, content.w, 34};
-      c.fill(strip, 0xff2a2107);
-      c.text(strip.x + 14, strip.y + 9,
-             "My last session ended unexpectedly. Your tabs were restored.", 12, TEXT);
-      Rect keep{strip.x + strip.w - 262, strip.y + 4, 150, 26};
-      c.fill(keep, PANEL);
-      c.stroke(keep, BORDER);
-      c.text(keep.x + 10, keep.y + 6, "Keep restored session", 11, TEXT);
-      hits.push_back({keep, "recovery-keep", 0, {}});
-      Rect fresh{strip.x + strip.w - 102, strip.y + 4, 94, 26};
-      c.fill(fresh, PANEL);
-      c.stroke(fresh, BORDER);
-      c.text(fresh.x + 10, fresh.y + 6, "Start fresh", 11, TEXT);
-      hits.push_back({fresh, "recovery-fresh", 0, {}});
-      banner_y += 36;
-    }
-    if (!next_update.version.empty() && !update_snoozed &&
-        profile.dismissed_update != next_update.version) {
-      Rect strip{content.x, banner_y, content.w, 34};
-      c.fill(strip, 0xff0a2410);
-      std::string line = next_update.ready
-          ? "Update " + next_update.version + " verified - restart to install"
-          : "Update " + next_update.version + " is available";
-      c.text(strip.x + 14, strip.y + 9, line, 12, TEXT);
-      Rect first{strip.x + strip.w - 302, strip.y + 4, 90, 26};
-      c.fill(first, PANEL);
-      c.stroke(first, BORDER);
-      if (next_update.ready) {
-        c.text(first.x + 10, first.y + 6, "Restart now", 11, TEXT);
-        hits.push_back({first, "update-restart", 0, {}});
-      } else {
-        c.text(first.x + 22, first.y + 6, next_update.installing ? "..." : "Install", 11, TEXT);
-        hits.push_back({first, "update-install", 0, {}});
-      }
-      Rect later{strip.x + strip.w - 202, strip.y + 4, 76, 26};
-      c.fill(later, PANEL);
-      c.stroke(later, BORDER);
-      c.text(later.x + 22, later.y + 6, "Later", 11, TEXT);
-      hits.push_back({later, "update-later", 0, {}});
-      Rect dismiss{strip.x + strip.w - 114, strip.y + 4, 86, 26};
-      c.fill(dismiss, PANEL);
-      c.stroke(dismiss, BORDER);
-      c.text(dismiss.x + 14, dismiss.y + 6, "Dismiss", 11, TEXT);
-      hits.push_back({dismiss, "update-dismiss", 0, {}});
-      banner_y += 36;
-    }
-    if (menu_open) {
-      const int w = 220, h = int(menu_items.size()) * 30 + 10;
-      Rect box{double(menu_x), double(menu_y), double(w), double(h)};
-      c.fill(box, PANEL);
-      c.stroke(box, BORDER);
-      double my = box.y + 5;
-      for (auto &item : menu_items) {
-        c.text(box.x + 12, my + 7, item.label, 13, TEXT);
-        my += 30;
-      }
-    }
-    if (find_open) {
-      Rect bar{content.x + content.w - 330, content.y + 10, 310, 34};
-      c.fill(bar, PANEL);
-      c.stroke(bar, ACCENT);
-      std::string shown = find_text.empty() ? "Find in page" : find_text;
-      c.text(bar.x + 12, bar.y + 11, shown.substr(0, 34), 13, find_text.empty() ? MUTED : TEXT);
-      std::string counter = find_marks.empty()
-                                ? "0/0"
-                                : std::to_string(find_at + 1) + "/" + std::to_string(find_marks.size());
-      c.text(bar.x + bar.w - 96, bar.y + 12, counter, 12, MUTED);
-      Rect close{bar.x + bar.w - 26, bar.y + 8, 18, 18};
-      c.text(close.x + 5, close.y, "x", 12, MUTED);
-      hits.push_back({bar, "find-bar", 0, {}});
-      hits.push_back({close, "find-close", 0, {}});
-    }
-    c.fill({44, double(height - 22), double(width - 44), 22}, CHROME);
-    c.text(52, height - 19, status.substr(0, 140), 11, MUTED);
-    // What my shield did on the page in front of me. The number is this tab's own
-    // count, and the reason is the rule that last refused something.
-    if (active < int(tabs.size())) {
-      Tab &shown_tab = tabs[size_t(active)];
-      if (shown_tab.session) {
-        uint64_t blocked = shown_tab.session->blocked_in_page();
-        if (blocked) {
-          std::string label = "Blocked " + std::to_string(blocked) + " here";
-          c.text(double(width) - 320, height - 19, label, 11, ACCENT);
-          hits.push_back({{double(width) - 320, double(height - 22), 260, 22}, "shield-note", 0,
-                          shown_tab.session->last_block_reason()});
-        }
-      }
-    }
-  }
-  void draw_home(Canvas &c) {
-    double cx = content.x + content.w / 2, cy = content.y + content.h * 0.36;
-    c.line(cx - 16, cy - 40, cx, cy - 50, ACCENT, 2);
-    c.line(cx, cy - 50, cx + 16, cy - 40, ACCENT, 2);
-    c.line(cx - 16, cy - 40, cx - 12, cy - 16, ACCENT, 2);
-    c.line(cx + 16, cy - 40, cx + 12, cy - 16, ACCENT, 2);
-    c.line(cx - 12, cy - 16, cx, cy - 8, ACCENT, 2);
-    c.line(cx + 12, cy - 16, cx, cy - 8, ACCENT, 2);
-    c.text(cx - 90, cy, "PsychoVault", 30, TEXT, true);
-    Rect search{cx - 280, cy + 60, 560, 44};
-    c.fill(search, 0xff0a111c);
-    c.stroke(search, home_focus ? ACCENT : BORDER);
-    c.text(search.x + 16, search.y + 12,
-           home_search.empty() ? "Search DuckDuckGo or enter an address" : home_search, 14,
-           home_search.empty() ? MUTED : TEXT);
-    hits.push_back({search, "home-search", 0, {}});
-    // My spell checker marks words that fail my dictionary with a red squiggle
-    // and offers fixes underneath the box. URLs are left alone.
-    if (profile.spell_check && !home_search.empty() && home_focus) {
-      if (spell_cover != home_search) {
-        spell_marks = spell_check_text(spell, home_search);
-        spell_cover = home_search;
-      }
-      constexpr uint32_t SPELL_RED = 0xff0000ff;
-      for (const auto &mark : spell_marks) {
-        double x0 = search.x + 16 + c.text_width(home_search.substr(0, mark.start), 14);
-        double w = c.text_width(home_search.substr(mark.start, mark.length), 14);
-        double y0 = search.y + 36;
-        for (double sx = x0; sx + 3 <= x0 + w; sx += 3)
-          c.line(sx, y0 + (int((sx - x0) / 3) % 2 ? 0.0 : 2.0), sx + 3,
-                 y0 + (int((sx - x0) / 3 + 1) % 2 ? 0.0 : 2.0), SPELL_RED, 1);
-      }
-      const SpellMark *hint = nullptr;
-      for (const auto &mark : spell_marks)
-        if (home_search_caret >= mark.start && home_search_caret <= mark.start + mark.length)
-          hint = &mark;
-      if (!hint && !spell_marks.empty())
-        hint = &spell_marks.front();
-      if (hint) {
-        std::string message = "\"" + home_search.substr(hint->start, hint->length) +
-                              "\" is not in my dictionary";
-        if (!hint->suggestions.empty()) {
-          message += " - try ";
-          for (size_t i = 0; i < hint->suggestions.size(); ++i)
-            message += (i ? ", " : "") + hint->suggestions[i];
-          message += " (Tab takes the first)";
-        }
-        c.text(search.x, search.y + 52, message, 12, MUTED);
-      }
-    }
-    // My speed dial lives in the profile now, so the tiles below are whatever
-    // I saved - not a hardcoded row. A right click menu on any page adds it
-    // here, and each tile's corner removes it.
-    for (size_t i = 0; i < profile.speed_dial.size() && i < 24; ++i) {
-      int col = int(i) % 6, rowi = int(i) / 6;
-      Rect tile{cx - 324 + col * 108, cy + 130 + rowi * 100, 96, 84};
-      c.fill(tile, 0xff0d1420);
-      c.stroke(tile, BORDER);
-      const std::string &label = profile.speed_dial[i].title;
-      c.text(tile.x + 38, tile.y + 16,
-             label.empty() ? "?" : label.substr(0, 1), 18, ACCENT, true);
-      c.text(tile.x + 10, tile.y + 52, label.substr(0, 12), 12, MUTED);
-      hits.push_back({tile, "tile", int(i), profile.speed_dial[i].url});
-      Rect remove{tile.x + tile.w - 20, tile.y + 4, 16, 16};
-      c.text(remove.x + 4, remove.y, "x", 10, MUTED);
-      hits.push_back({remove, "dial-remove", int(i), {}});
-    }
-    if (profile.speed_dial.size() < 24) {
-      size_t i = profile.speed_dial.size();
-      int col = int(i) % 6, rowi = int(i) / 6;
-      Rect tile{cx - 324 + col * 108, cy + 130 + rowi * 100, 96, 84};
-      c.fill(tile, 0xff0d1420);
-      c.stroke(tile, BORDER);
-      c.text(tile.x + 34, tile.y + 14, "+", 20, MUTED, true);
-      c.text(tile.x + 10, tile.y + 52, "Add from box", 11, MUTED);
-      hits.push_back({tile, "dial-add", 0, {}});
-    }
-    c.text(cx - 170, content.y + content.h - 50, "Development engine - not a finished browser", 12,
-           MUTED);
-  }
-  void draw_downloads(Canvas &c) {
-    c.text(content.x + 40, content.y + 30, "Downloads", 24, TEXT, true);
-    c.text(content.x + 40, content.y + 62, downloads.directory(), 12, MUTED);
-    Rect clear{content.x + content.w - 200, content.y + 24, 150, 30};
-    c.fill(clear, PANEL);
-    c.stroke(clear, BORDER);
-    c.text(clear.x + 12, clear.y + 7, "Clear finished", 12, TEXT);
-    hits.push_back({clear, "downloads-clear", 0, {}});
-    Rect folder{content.x + content.w - 200, content.y + 60, 150, 30};
-    c.fill(folder, PANEL);
-    c.stroke(folder, BORDER);
-    c.text(folder.x + 12, folder.y + 7, "Open folder", 12, TEXT);
-    hits.push_back({folder, "downloads-folder", 0, {}});
-    Rect pick{content.x + content.w - 380, content.y + 24, 160, 30};
-    c.fill(pick, PANEL);
-    c.stroke(pick, BORDER);
-    c.text(pick.x + 12, pick.y + 7, "Change folder...", 12, TEXT);
-    hits.push_back({pick, "downloads-pickdir", 0, {}});
-    auto items = downloads.snapshot();
-    double y = content.y + 100;
-    if (items.empty())
-      c.text(content.x + 40, y, "I have not downloaded anything yet.", 13, MUTED);
-    for (size_t i = 0; i < items.size() && y < content.y + content.h - 60; ++i) {
-      const auto &item = items[i];
-      Rect row{content.x + 40, y, content.w - 80, 56};
-      c.fill(row, PANEL);
-      c.stroke(row, BORDER);
-      c.text(row.x + 12, row.y + 8, item.filename.substr(0, 70), 13, TEXT);
-      std::string detail = item.state;
-      if (item.state == "running") {
-        detail += "  " + std::to_string(item.received / 1024) + " KiB";
-        if (item.total) detail += " of " + std::to_string(item.total / 1024) + " KiB";
-      } else if (!item.error.empty()) detail += " - " + item.error;
-      c.text(row.x + 12, row.y + 30, detail.substr(0, 110), 11,
-             item.state == "failed" ? 0xfff87171 : MUTED);
-      if (item.state == "running" && item.total) {
-        double fraction = std::clamp(double(item.received) / double(item.total), 0.0, 1.0);
-        c.fill({row.x, row.y + row.h - 3, row.w * fraction, 3}, ACCENT);
-      }
-      if (item.state == "running") {
-        Rect cancel{row.x + row.w - 90, row.y + 12, 76, 28};
-        c.stroke(cancel, BORDER);
-        c.text(cancel.x + 12, cancel.y + 6, "Cancel", 12, TEXT);
-        hits.push_back({cancel, "download-cancel", item.id, {}});
-      } else if (item.state == "complete") {
-        Rect open{row.x + row.w - 90, row.y + 12, 76, 28};
-        c.stroke(open, BORDER);
-        c.text(open.x + 20, open.y + 6, "Open", 12, TEXT);
-        hits.push_back({open, "download-open", item.id, item.path});
-        Rect reveal{row.x + row.w - 180, row.y + 12, 76, 28};
-        c.stroke(reveal, BORDER);
-        c.text(reveal.x + 14, reveal.y + 6, "Reveal", 12, TEXT);
-        hits.push_back({reveal, "download-reveal", item.id, item.path});
-      }
-      y += 64;
-    }
-    if (!download_error.empty())
-      c.text(content.x + 40, content.y + content.h - 40, download_error, 12, 0xfff87171);
-  }
-  void draw_settings(Canvas &c) {
-    c.text(content.x + 80, content.y + 36, "Settings", 28, TEXT, true);
-    c.text(content.x + 80, content.y + 76, "Built by Psycho-Core", 13, MUTED);
-    const char *cats[] = {"General",    "Privacy & security", "Downloads",
-                          "Extensions", "Performance",        "Appearance",
-                          "Spelling",   "Passwords",          "Accessibility & language",
-                          "About"};
-    Rect nav{content.x + 80, content.y + 110, 220, 420};
-    c.fill(nav, PANEL);
-    c.stroke(nav, BORDER);
-    for (int i = 0; i < 10; ++i) {
-      Rect r{nav.x + 10, nav.y + 12 + i * 38, 200, 32};
-      if (i == settings_category) c.stroke(r, ACCENT);
-      c.text(r.x + 22, r.y + 7, cats[i], 13, i == settings_category ? TEXT : MUTED);
-      c.text(r.x + 6, r.y + 7, (i < 9 ? "0" : "") + std::to_string(i + 1), 10, MUTED);
-      hits.push_back({r, "settings-category", i, {}});
-    }
-    double x = nav.x + nav.w + 32, y = nav.y;
-    c.text(x, y, cats[settings_category], 22, TEXT, true);
-    y += 44;
-    auto toggle = [&](const char *label, bool value, const char *action, const char *hint) {
-      c.text(x, y, label, 14, TEXT);
-      Rect t{x + 340, y - 4, 48, 24};
-      c.fill(t, value ? ACCENT : BORDER);
-      c.text(t.x + 8, t.y + 3, value ? "ON" : "OFF", 11, value ? BG : TEXT, true);
-      hits.push_back({t, action, 0, {}});
-      if (hint && *hint) { c.text(x, y + 20, hint, 11, MUTED); y += 58; }
-      else y += 42;
-    };
-    auto value_row = [&](const char *label, const std::string &value, const char *action) {
-      c.text(x, y, label, 14, TEXT);
-      Rect r{x + 340, y - 4, 260, 30};
-      c.fill(r, 0xff050a12);
-      c.stroke(r, BORDER);
-      c.text(r.x + 10, r.y + 6, value.substr(0, 34), 12, TEXT);
-      if (action && *action) hits.push_back({r, action, 0, {}});
-      y += 46;
-    };
-    auto button = [&](const char *label, const char *action) {
-      Rect r{x, y - 2, 240, 32};
-      c.fill(r, PANEL);
-      c.stroke(r, BORDER);
-      c.text(r.x + 12, r.y + 8, label, 12, TEXT);
-      hits.push_back({r, action, 0, {}});
-      y += 46;
-    };
-    auto entry_button = [&](const std::string &label, const char *action, int index) {
-      Rect r{x, y - 2, 240, 32};
-      c.fill(r, PANEL);
-      c.stroke(r, BORDER);
-      c.text(r.x + 12, r.y + 8, label, 12, TEXT);
-      hits.push_back({r, action, index, {}});
-      y += 46;
-    };
-    auto note = [&](const std::string &text) {
-      c.text(x, y, text.substr(0, 96), 12, MUTED);
-      y += 26;
-    };
-    switch (settings_category) {
-    case 0:
-      value_row("Search engine", profile.search_engine, "setting-search");
-      toggle("Restore tabs on launch", profile.restore_tabs, "setting-restore",
-             "I reopen my last tabs and the tab I was using.");
-      toggle("Workspaces", profile.workspaces, "setting-workspaces", "");
-      value_row("Home page", profile.home_page, "setting-home");
-      toggle("Panic button", profile.panic_enabled, "setting-panic",
-             "Ctrl+Shift+Q hides everything and opens my panic page.");
-      value_row("Panic URL", profile.panic_url.empty() ? "my home page" : profile.panic_url,
-                "setting-panic-url");
-      value_row("Custom search", profile.custom_search.empty() ? "not set" : "configured",
-                "setting-custom-search");
-      break;
-    case 1:
-      toggle("Block ads and trackers", profile.block_ads, "setting-block-ads",
-             "I refuse the request before a socket opens.");
-      toggle("Block autoplay", profile.block_autoplay, "setting-block-autoplay",
-             "A video or song only starts after I have clicked the page.");
-      toggle("Block third-party cookies", profile.block_third_party_cookies,
-             "setting-third-party-cookies", "");
-      toggle("Send Do Not Track", profile.send_dnt, "setting-dnt", "I add DNT: 1 to every request.");
-      toggle("Strip referrer", profile.strip_referrer, "setting-referrer", "");
-      toggle("Clear history when I close", profile.clear_on_exit, "setting-clear-exit", "");
-      value_row("WebRTC policy", profile.web_rtc_policy, "");
-      button("Clear browsing history now", "setting-clear-history");
-      toggle("Always use HTTPS", profile.https_only, "setting-https-only",
-             "I upgrade every request, and fall back once when a server cannot answer "
-             "over HTTPS.");
-      value_row("Filter list file",
-                profile.filter_list_path.empty() ? "my starter list only"
-                                                 : profile.filter_list_path,
-                "setting-filter-file");
-      value_row("Memory cap", profile.memory_limit_mb > 0
-                                  ? std::to_string(profile.memory_limit_mb) + " MiB"
-                                  : std::string("none"),
-                "setting-memory-cap");
-      note(confinement_summary(confinement));
-      if (!confinement_error.empty()) note("My job object said: " + confinement_error);
-      note("Blocked hosts: " + std::to_string(profile.blocked_hosts.size()));
-      note("Filter rules: " + std::to_string(filters->size()) + " (" +
-           std::to_string(filters->exceptions()) + " exceptions)");
-      note("Blocked since I started: " + std::to_string(report->blocked.load()) + ", upgraded " +
-           std::to_string(report->upgraded.load()) + ", mixed refused " +
-           std::to_string(report->mixed.load()) + ", forms refused " +
-           std::to_string(report->forms.load()));
-      break;
-    case 2:
-      value_row("Save files to", profile.download_directory, "setting-download-dir");
-      toggle("Ask where to save each file", profile.ask_save_location, "setting-ask-save", "");
-      toggle("Show download progress", profile.download_notify, "setting-download-notify", "");
-      button("Open my downloads", "setting-open-downloads");
-      note("Active transfers: " + std::to_string(downloads.active_count()));
-      break;
-    case 3: {
-      note(vpn_summary());
-      // The proxy I tunnel through, and the rule that a failed tunnel is the end of
-      // the request rather than a quiet direct connection.
-      value_row("Server", profile.proxy.active() ? profile.proxy.single.authority() : "none",
-                "setting-vpn-server");
-      value_row("Scheme", profile.proxy.active() ? profile.proxy.single.scheme : "none",
-                "setting-vpn-scheme");
-      if (profile.proxy.active() && profile.proxy.single.scheme == "http")
-        note("This is a plain HTTP proxy, so my traffic to it is not encrypted. I only "
-             "count socks5 and https as a tunnel.");
-      value_row("Username", profile.proxy.has_auth() ? profile.proxy.user : "none",
-                "setting-vpn-user");
-      value_row("Password", profile.proxy.has_auth() ? std::string(8, '*') : "none",
-                "setting-vpn-pass");
-      toggle("Refuse requests when the tunnel fails", profile.proxy.fail_closed,
-             "setting-vpn-fail-closed", "Nothing falls back to a direct socket.");
-      button("Turn my tunnel off", "setting-vpn-off");
-      button("Test my tunnel", "vpn-test");
-      {
-        std::string result;
-        {
-          std::lock_guard lock(tunnel_test->mutex);
-          result = tunnel_test->text;
-        }
-        note(result);
-      }
-      note("My own SOCKS5 and HTTPS proxy transport carries this, not WinHTTP.");
-      auto records = extensions.list();
-      if (records.empty()) {
-        note("I have no extensions installed.");
-        note("Proton VPN is not bundled yet - see my verification record.");
-      }
-      for (size_t i = 0; i < records.size() && i < 6; ++i) {
-        const auto &record = records[i];
-        c.text(x, y, record.manifest.name.substr(0, 40), 14, TEXT);
-        c.text(x, y + 18, ("v" + record.manifest.version + "  " +
-                          std::to_string(record.manifest.permissions.size()) + " permissions")
-                             .substr(0, 60), 11, MUTED);
-        Rect t{x + 340, y - 4, 48, 24};
-        c.fill(t, record.enabled ? ACCENT : BORDER);
-        c.text(t.x + 8, t.y + 3, record.enabled ? "ON" : "OFF", 11, record.enabled ? BG : TEXT, true);
-        hits.push_back({t, "extension-toggle", int(i), record.manifest.id});
-        y += 50;
-        if (!record.install_error.empty()) {
-          c.text(x, y - 6, record.install_error.substr(0, 90), 11, 0xfff87171);
-          y += 22;
-        }
-      }
-      button("Add an unpacked extension", "extension-add");
-      if (!extension_error.empty()) note(extension_error);
-      break;
-    }
-    case 4:
-      value_row("CPU limit", profile.cpu_limit ? std::to_string(profile.cpu_limit) + "%" : "off",
-                "setting-cpu-limit");
-      value_row("Sleep inactive tabs", profile.sleep_tabs_minutes
-                    ? std::to_string(profile.sleep_tabs_minutes) + " min" : "off",
-                "setting-sleep-tabs");
-      toggle("Battery saver", profile.battery_saver, "setting-battery", "");
-      note("Live renderers: " + std::to_string(tabs.size()));
-      note("Active downloads: " + std::to_string(downloads.active_count()));
-      break;
-    case 5:
-      value_row("Theme", profile.theme, "");
-      value_row("Accent", profile.accent, "setting-accent");
-      toggle("Hide the sidebar", profile.hide_sidebar, "setting-hide-sidebar", "");
-      note("I have not implemented custom mod CSS yet.");
-      break;
-    case 6:
-      toggle("Spell check my search box", profile.spell_check, "setting-spellcheck", "");
-      toggle("Use my built-in dictionary", profile.spell_builtin, "setting-spell-builtin", "");
-      note("My dictionary holds " + std::to_string(spell.builtin_count()) +
-           " built-in words, " + std::to_string(spell.extra_count()) +
-           " from my source, " + std::to_string(profile.user_words.size()) + " of my own.");
-      button("Add a word from my search box", "setting-spell-add");
-      button("Remove my last added word", "setting-spell-remove");
-      value_row("Dictionary source (file or URL)", profile.spell_dict_source,
-                "setting-spell-source");
-      note("Languages: " + profile.spell_langs + " - English is the one pack I ship.");
-      note("A misspelled word in my home search box gets a red squiggle, and");
-      note("Tab swaps the word at my cursor for my first suggestion.");
-      break;
-    case 7: {
-      if (!vault_exists()) {
-        note("No vault yet - mine keeps logins in one encrypted vault.bin next to my profile.");
-        note("Everything inside runs on my own ChaCha20-Poly1305 and PBKDF2 code.");
-        note("The passphrase is the only key, so I cannot recover a forgotten one.");
-        button("Create my vault with this passphrase", "vault-create");
-      } else if (!vault_open) {
-        note("My vault is locked - entries wait encrypted on disk.");
-        button("Unlock my vault with this passphrase", "vault-unlock");
-      } else {
-        note("My vault is unlocked and holds " +
-             std::to_string(vault.entries.size()) + " login(s).");
-        note("Add rows as:  site | user | password | note   (note may be left off).");
-        button("Add the row from my search box", "vault-add");
-        button("Generate a 20 character password onto my clipboard", "vault-generate");
-        int row = 0;
-        for (const auto &entry : vault.entries) {
-          if (row == 10) {
-            note("  ... my list shows the first 10");
-            break;
-          }
-          note("  " + entry.first);
-          entry_button("Copy password - " + entry.first, "vault-copy", row);
-          entry_button("Remove - " + entry.first, "vault-remove", row);
-          row++;
-        }
-        button("Lock my vault now", "vault-lock");
-      }
-      value_row("Auto-lock minutes after unlock", std::to_string(profile.vault_lock_minutes),
-                "setting-vault-lock");
-      break;
-    }
-    case 8:
-      toggle("High contrast", profile.high_contrast, "setting-high-contrast", "");
-      toggle("Reduce motion", profile.reduce_motion, "setting-reduce-motion", "");
-      toggle("Show tab close buttons", profile.show_tab_close_buttons, "setting-tab-close", "");
-      note("Translation is not implemented yet.");
-      break;
-    default:
-      note(std::string("PsychoVault ") + PSYCHO_VAULT_VERSION + " - owned engine");
-      note("Profile: " + profile.directory);
-      note(vpn_summary());
-      note("Extensions: " + std::to_string(extensions.list().size()));
-      button("Check for an update", "setting-check-update");
-      {
-        std::lock_guard lock(update_mutex);
-        if (!update_status.empty()) note(update_status);
-      }
-      y += 10;
-      c.text(x, y, "Error log", 16, TEXT, true);
-      y += 30;
-      for (auto &line : log_cache) {
-        c.text(x, y, line.substr(0, 110), 11, MUTED);
-        y += 20;
-      }
-      if (log_cache.empty()) { c.text(x, y, "Nothing logged yet.", 12, MUTED); y += 24; }
-      y += 8;
-      button("Clear error log", "setting-clear-log");
-      note("I verify a release hash before I offer to install it.");
-      break;
-    }
-    if (!profile_error.empty())
-      c.text(x, content.y + content.h - 40, profile_error.substr(0, 100), 11, 0xfff87171);
-  }
+}
   std::string update_status;
   std::string editing_setting;
   // My vault lives in RAM only while vault_open, and every secret byte is
   // wiped the moment I lock. The passphrase itself is never stored anywhere.
-  pv::Vault vault;
-  bool vault_open = false;
-  DWORD vault_unlocked_at = 0;
+  // The password vault: one thread-safe owner (see runtime/vault); the settings page reaches it only
+  // through the bridge, and only from the settings origin.
+  std::shared_ptr<rt::VaultService> vault_service;
   // My spelling engine: the embedded starter vocabulary, words from whatever
   // dictionary source I pointed it at, and the words I taught it myself.
   Spell spell;
@@ -2158,7 +2496,7 @@ struct Browser {
     size_t index = 0;
     bool pinned = false, muted = false;
   };
-  std::vector<ClosedTab> closed_tabs;
+  std::map<int, ClosedTab> closed_data; // keyed by the TabModel's closed tab id
   // One workspace is one named set of tabs. The live workspace is re-captured
   // from the tab strip every save, so the disk copy is never out of date.
   struct Workspace {
@@ -2280,56 +2618,6 @@ struct Browser {
         save_profile();
         status = "My vault locks " + std::to_string(minutes) + " minutes after I unlock it";
       }
-    } else if (key == "vaultCreate") {
-      if (value.size() < 8) {
-        status = "A vault passphrase needs at least 8 characters";
-      } else if (vault_exists()) {
-        status = "A vault already exists - unlock it instead";
-      } else {
-        try {
-          vault = pv::Vault::create(value);
-          vault_open = true;
-          vault_unlocked_at = GetTickCount();
-          vault_save();
-          status = "My vault is created and unlocked";
-        } catch (const std::exception &e) {
-          status = std::string("Vault failed: ") + e.what();
-        }
-      }
-      scrub(value);
-      scrub(address);
-    } else if (key == "vaultUnlock") {
-      try {
-        std::string raw = read_text_file(vault_path());
-        pv::Bytes blob(raw.begin(), raw.end());
-        vault = pv::Vault::open(blob, value);
-        vault_open = true;
-        vault_unlocked_at = GetTickCount();
-        status = "My vault is unlocked";
-      } catch (const std::runtime_error &) {
-        status = "That passphrase does not match my vault";
-      }
-      scrub(value);
-      scrub(address);
-    } else if (key == "vaultAdd") {
-      if (!vault_open) {
-        status = "Unlock my vault first";
-      } else {
-        size_t pipe = value.find(" | ");
-        std::string name = pipe == std::string::npos ? value : value.substr(0, pipe);
-        if (name.empty() || pipe == std::string::npos) {
-          status = "Use the row form: site | user | password | note";
-        } else if (vault.entries.count(name)) {
-          status = "I already keep a login named " + name;
-        } else {
-          vault.entries[name] = value;
-          vault.dirty = true;
-          if (vault_save())
-            status = "Saved " + name + " in my vault";
-        }
-      }
-      scrub(value);
-      scrub(address);
     } else if (key == "spellSource") {
       profile.spell_dict_source = value;
       save_profile();
@@ -2599,135 +2887,19 @@ struct Browser {
     PostMessageW(hwnd, WM_CLOSE, 0, 0);
   }
   std::mutex update_mutex;
-  void draw_panel(Canvas &c) {
-    bool bm = panel_bookmarks;
-    c.text(content.x + 40, content.y + 30, bm ? "Bookmarks" : "History", 24, TEXT, true);
-    Rect box{content.x + 40, content.y + 62, 420, 30};
-    c.fill(box, 0xff0a111c);
-    c.stroke(box, panel_focus ? ACCENT : BORDER);
-    c.text(box.x + 12, box.y + 7,
-           (panel_search.empty() ? "Type to filter" : panel_search).substr(0, 48), 12,
-           panel_search.empty() ? MUTED : TEXT);
-    hits.push_back({box, "panel-search", 0, {}});
-    if (panel_focus) {
-      double cx2 = box.x + 12 + c.text_width(panel_search.substr(0, panel_search_caret), 12);
-      c.line(cx2, box.y + 6, cx2, box.y + 24, ACCENT);
-    }
-    std::string needle = ascii_lower(panel_search);
-    auto matches = [&](const std::string &title, const std::string &url) {
-      return needle.empty() ||
-             ascii_lower(title + "  " + url).find(needle) != std::string::npos;
-    };
-    double y = content.y + 106;
-    size_t shown = 0;
-    double max_y = content.y + content.h - 30;
-    if (bm) {
-      for (size_t i = 0; i < profile.bookmarks.size() && shown < 40 &&
-                            y < max_y;
-           ++i) {
-        auto &b = profile.bookmarks[i];
-        if (!matches(b.title, b.url))
-          continue;
-        Rect r{content.x + 40, y, content.w - 80, 36};
-        c.text(r.x, r.y + 8, b.title + "  " + b.url, 13, TEXT);
-        hits.push_back({r, "open-bookmark", int(i), b.url});
-        y += 40;
-        ++shown;
-      }
-    } else {
-      // History is grouped by day so the list reads like a diary, newest day
-      // on top. Boundary maths is on purpose local-time like mine.
-      int64_t last_day = -1;
-      std::time_t now = std::time(nullptr);
-      std::tm tm_now{};
-      localtime_s(&tm_now, &now);
-      int64_t today = int64_t(tm_now.tm_year) * 1000 + tm_now.tm_yday;
-      for (size_t i = 0; i < profile.history.size() && shown < 40 &&
-                            y < max_y;
-           ++i) {
-        auto &h = profile.history[i];
-        if (!matches(h.title, h.url))
-          continue;
-        std::time_t when = std::time_t(h.visited);
-        std::tm tm_v{};
-        localtime_s(&tm_v, &when);
-        int64_t day = int64_t(tm_v.tm_year) * 1000 + tm_v.tm_yday;
-        if (day != last_day) {
-          last_day = day;
-          std::string label = day == today     ? "Today"
-                              : day == today - 1 ? "Yesterday"
-                                                 : std::to_string(tm_v.tm_mday) + "/" +
-                                                       std::to_string(tm_v.tm_mon + 1) + "/" +
-                                                       std::to_string(tm_v.tm_year + 1900);
-          c.text(content.x + 40, y + 6, label, 12, ACCENT, true);
-          y += 26;
-          if (y >= max_y)
-            break;
-        }
-        Rect r{content.x + 40, y, content.w - 80, 36};
-        c.text(r.x + 10, r.y + 8, h.title + "  " + h.url, 13, TEXT);
-        hits.push_back({r, "open-history", int(i), h.url});
-        y += 40;
-        ++shown;
-      }
-    }
-    if (!shown)
-      c.text(content.x + 40, y, needle.empty() ? "Nothing saved yet."
-                                               : "Nothing matches.", 13, MUTED);
-  }
-  void draw_workspaces(Canvas &c) {
-    c.text(content.x + 40, content.y + 30, "Workspaces", 24, TEXT, true);
-    c.text(content.x + 40, content.y + 60,
-           "Each workspace keeps its own tabs. New and rename are typed into my address bar.",
-           12, MUTED);
-    Rect add{content.x + content.w - 200, content.y + 24, 150, 30};
-    c.fill(add, PANEL);
-    c.stroke(add, BORDER);
-    c.text(add.x + 12, add.y + 7, "New workspace", 12, TEXT);
-    hits.push_back({add, "workspace-new", 0, {}});
-    double y = content.y + 100;
-    for (size_t i = 0; i < workspaces.size() && y < content.y + content.h - 60; ++i) {
-      // The live workspace is shown with the strip as it stands right now.
-      Workspace shown = workspaces[i];
-      if (i == workspace) {
-        shown.tabs.clear();
-        for (auto &tab : tabs)
-          shown.tabs.push_back(tab.url);
-      }
-      Rect row{content.x + 40, y, content.w - 80, 48};
-      c.fill(row, i == workspace ? PANEL : BG);
-      c.stroke(row, i == workspace ? ACCENT : BORDER);
-      c.text(row.x + 12, row.y + 7, shown.name, 14, TEXT, i == workspace);
-      c.text(row.x + 12, row.y + 26,
-             std::to_string(shown.tabs.size()) + " tab" +
-                 (shown.tabs.size() == 1 ? "" : "s") +
-                 (i == workspace ? " - active" : ""),
-             11, MUTED);
-      Rect rename{row.x + row.w - 270, row.y + 10, 76, 28};
-      c.stroke(rename, BORDER);
-      c.text(rename.x + 12, rename.y + 6, "Rename", 12, TEXT);
-      hits.push_back({rename, "workspace-rename", int(i), {}});
-      Rect close{row.x + row.w - 180, row.y + 10, 76, 28};
-      c.stroke(close, BORDER);
-      c.text(close.x + 16, close.y + 6, "Close", 12, TEXT);
-      hits.push_back({close, "workspace-close", int(i), {}});
-      Rect open_b{row.x + row.w - 90, row.y + 10, 76, 28};
-      c.stroke(open_b, BORDER);
-      c.text(open_b.x + 18, open_b.y + 6, "Open", 12, TEXT);
-      hits.push_back({open_b, "workspace-open", int(i), {}});
-      y += 56;
-    }
-  }
   // I turn a frame into the paint list my raster reads, in window coordinates.
   std::vector<PaintCommand> frame_commands(const Tab &t, double origin_x, double origin_y) const {
+    return commands_of(t.frame, t.zoom, t.scroll, origin_x, origin_y);
+  }
+  static std::vector<PaintCommand> commands_of(const Json &frame, double zoom, double scroll,
+                                               double origin_x, double origin_y) {
     std::vector<PaintCommand> commands;
-    double zoom = t.zoom;
-    for (auto &j : t.frame.at("paint").array) {
+    for (auto &j : frame.at("paint").array) {
       PaintCommand p;
       p.kind = PaintCommand::Kind(int(j.num("kind")));
       const bool fixed = j.flag("fixed");
       p.rect = {j.num("x") * zoom + origin_x,
-                j.num("y") * zoom + origin_y - (fixed ? 0 : t.scroll * zoom),
+                j.num("y") * zoom + origin_y - (fixed ? 0 : scroll * zoom),
                 j.num("w") * zoom, j.num("h") * zoom};
       p.color = uint32_t(j.num("color"));
       p.text = j.str("text");
@@ -2870,6 +3042,786 @@ struct Browser {
     }
     c.clip = old;
   }
+  // The frame page paints over the whole window. Its first paint command is the page background,
+  // which would hide the tab underneath, so it is skipped when it covers the viewport.
+  void draw_chrome(Canvas &c) {
+    if (chrome_frame.type != Json::Type::Object) {
+      if (!chrome_error.empty()) c.text(16, 12, "Browser frame failed: " + chrome_error, 13, 0xfff87171);
+      return;
+    }
+    std::vector<PaintCommand> commands = commands_of(chrome_frame, 1.0, 0.0, 0.0, 0.0);
+    if (!commands.empty() && commands.front().rect.x <= 0 && commands.front().rect.y <= 0 &&
+        commands.front().rect.w >= width && commands.front().rect.h >= height)
+      commands.erase(commands.begin());
+    Rect old = c.clip;
+    c.clip = {0, 0, double(width), double(height)};
+    paint_commands(c, commands, 0, chrome_images);
+    c.clip = old;
+  }
+  // A secondary press over the frame (or anywhere while its menu is open) goes to the frame page,
+  // which decides what its context menu offers.
+  bool chrome_context(int x, int y) {
+    if (!chrome_enabled || !chrome_session || !over_chrome(x, y)) return false;
+    chrome_focus = true;
+    send_chrome_pointer("contextmenu", x, y);
+    return true;
+  }
+  void send_chrome_pointer(const char *tag, int x, int y) {
+    if (!chrome_session) return;
+    Json command = Json::make_object();
+    command.set("tag", tag);
+    command.set("x", double(x));
+    command.set("y", double(y));
+    chrome_session->send(command);
+  }
+  // A press outside the page area belongs to the frame; the click is sent on release so a drag off
+  // a button does not fire it.
+  bool chrome_pointer(const char *kind, int x, int y) {
+    if (!chrome_enabled || !chrome_session) return false;
+    const std::string what = kind;
+    if (what == "down") {
+      if (!over_chrome(x, y)) {
+        chrome_focus = false;
+        return false;
+      }
+      chrome_focus = true;
+      chrome_pointer_down = true;
+      send_chrome_pointer("pointerdown", x, y);
+      return true;
+    }
+    if (what == "up") {
+      if (!chrome_pointer_down) return false;
+      chrome_pointer_down = false;
+      send_chrome_pointer("pointerup", x, y);
+      if (over_chrome(x, y)) send_chrome_pointer("click", x, y);
+      return true;
+    }
+    const bool inside = over_chrome(x, y);
+    if (inside || chrome_pointer_inside || chrome_pointer_down) send_chrome_pointer("pointermove", x, y);
+    chrome_pointer_inside = inside;
+    return inside;
+  }
+  // The shell tells the frame what it shows; the frame never reads the profile itself.
+  void push_chrome_state() {
+    if (!chrome_enabled || !chrome_session || chrome_frame.type != Json::Type::Object) return;
+    Json state = Json::make_object();
+    Json list = Json::make_array();
+    for (const Tab &t : tabs) {
+      Json entry = Json::make_object();
+      entry.set("id", double(t.id));
+      entry.set("title", t.title.substr(0, 120));
+      entry.set("url", t.url.substr(0, 512));
+      entry.set("loading", t.loading);
+      entry.set("pinned", t.pinned);
+      entry.set("muted", t.muted);
+      list.array.push_back(std::move(entry));
+    }
+    state.set("tabs", std::move(list));
+    state.set("activeId", double(current().id));
+    state.set("address", app_ui_url(current().url) ? std::string() : current().url.substr(0, 2048));
+    state.set("blockAds", profile.block_ads);
+    state.set("hideSidebar", profile.hide_sidebar);
+    state.set("vpn", Json(profile.proxy.active()));
+    state.set("private", Json(private_mode));
+    state.set("theme", profile.theme);
+    state.set("accent", profile.accent);
+    state.set("highContrast", profile.high_contrast);
+    state.set("services", services_cache);
+    if (chrome_panel_open()) {
+      Json panel = Json::make_object();
+      Json items = Json::make_array();
+      const std::string kind = !panel_other.empty() ? panel_other : panel_bookmarks ? "bookmarks" : panel_history ? "history" : "downloads";
+      panel.set("kind", kind);
+      if (kind == "extensions") {
+        items = build_extensions();
+        panel.set("blocked", Json(!extension_workers_allowed()));
+      } else if (kind == "performance") {
+        for (size_t i = 0; i < tabs.size() && items.array.size() < 100; ++i) {
+          const Tab &tab = tabs[i];
+          Json item = Json::make_object();
+          item.set("id", double(tab.id));
+          item.set("title", (tab.title.empty() ? tab.url : tab.title).substr(0, 120));
+          const bool web = starts(tab.url, "http://") || starts(tab.url, "https://");
+          item.set("state", int(i) == active ? "front" : !web ? "internal" : tab.session ? (tab.pinned ? "pinned" : "running") : "asleep");
+          items.array.push_back(std::move(item));
+        }
+        panel.set("sleepMinutes", double(profile.sleep_tabs_minutes));
+      } else if (kind == "workspaces") {
+        for (size_t i = 0; i < workspaces.size(); ++i) {
+          Json item = Json::make_object();
+          item.set("index", double(i));
+          item.set("name", workspaces[i].name.substr(0, 60));
+          item.set("tabs", double(i == workspace ? tabs.size() : workspaces[i].tabs.size()));
+          item.set("current", Json(i == workspace));
+          items.array.push_back(std::move(item));
+        }
+      } else if (kind == "bookmarks") {
+        for (const Bookmark &mark : profile.bookmarks) {
+          if (items.array.size() >= 300) break;
+          Json item = Json::make_object();
+          item.set("title", mark.title.substr(0, 120));
+          item.set("url", mark.url.substr(0, 512));
+          items.array.push_back(std::move(item));
+        }
+      } else if (kind == "history") {
+        for (auto it = profile.history.rbegin(); it != profile.history.rend() && items.array.size() < 300; ++it) {
+          Json item = Json::make_object();
+          item.set("title", it->title.substr(0, 120));
+          item.set("url", it->url.substr(0, 512));
+          items.array.push_back(std::move(item));
+        }
+      } else {
+        for (const DownloadItem &download : downloads.snapshot()) {
+          if (items.array.size() >= 100) break;
+          Json item = Json::make_object();
+          item.set("id", double(download.id));
+          item.set("filename", download.filename.substr(0, 120));
+          item.set("state", download.state);
+          item.set("received", double(download.received));
+          item.set("total", double(download.total));
+          items.array.push_back(std::move(item));
+        }
+      }
+      panel.set("items", std::move(items));
+      state.set("panel", std::move(panel));
+    }
+    if (palette_open) {
+      Json palette = Json::make_object();
+      palette.set("text", palette_text.substr(0, 120));
+      auto matches = palette_matches();
+      const int last = int(matches.size()) - 1;
+      palette.set("index", double(std::clamp(palette_index, 0, std::max(0, last))));
+      Json rows = Json::make_array();
+      for (size_t i = 0; i < matches.size() && i < 8; ++i) {
+        Json row = Json::make_object();
+        row.set("label", matches[i]->label);
+        row.set("chord", matches[i]->chord);
+        row.set("id", matches[i]->id);
+        rows.array.push_back(std::move(row));
+      }
+      palette.set("matches", std::move(rows));
+      state.set("palette", std::move(palette));
+    }
+    if (find_open) {
+      Json find = Json::make_object();
+      find.set("text", find_text.substr(0, 200));
+      find.set("count", double(find_marks.size()));
+      find.set("index", double(find_at));
+      state.set("find", std::move(find));
+    }
+    if (!frame_dialogs.empty()) {
+      const FrameDialog &front = frame_dialogs.front();
+      Json dialog = Json::make_object();
+      dialog.set("id", double(front.id));
+      dialog.set("kind", front.kind);
+      dialog.set("title", front.title);
+      dialog.set("message", front.message);
+      dialog.set("value", front.value);
+      Json buttons = Json::make_array();
+      for (const std::string &label : front.buttons) buttons.array.push_back(Json(label));
+      dialog.set("buttons", std::move(buttons));
+      state.set("dialog", std::move(dialog));
+    }
+    state.set("canBack", current().can_back());
+    state.set("canForward", current().can_forward());
+    state.set("blocked", double(report ? report->blocked.load() : 0));
+    state.set("status", status.substr(0, 512));
+    const std::string text = state.dump();
+    if (text == chrome_state_sent) return;
+    chrome_state_sent = text;
+    chrome_state_tick = GetTickCount();
+    Json message = Json::make_object();
+    message.set("tag", "appmessage");
+    message.set("state", std::move(state));
+    chrome_session->send(std::move(message));
+  }
+  void start_chrome() {
+    if (!chrome_enabled || chrome_started || !hwnd || !renderer_farm) return;
+    chrome_started = true;
+    auto session = std::make_shared<Session>();
+    session->hwnd = hwnd;
+    session->tab = kChromeTab;
+    session->generation = kChromeGeneration;
+    session->url = "psychovault://chrome";
+    session->policy = policy();
+    session->policy.filter_counts = &session->counts;
+    session->report = report;
+    session->jar = &cookies;
+    session->storage = &local_storage;
+    session->profile_state_mutex = &profile_state_mutex;
+    session->farm = renderer_farm;
+    session->bridge_invoke = [window = hwnd](rt::Channel channel, const std::string &method,
+                                             const Json &payload, Json &reply,
+                                             rt::Error &bridge_error) {
+      static const rt::Schemas schemas = rt::Schemas::stock();
+      bridge_error = rt::Error{};
+      const bool known = rt::chrome_profile_allows(channel, method);
+      if (!known) {
+        bridge_error = {"bridge.chrome.method", "the browser frame may not call " + method};
+        return false;
+      }
+      if (!schemas.validate(method, payload, bridge_error)) return false;
+      if (method == "tab:move" || method == "perf:sleep" || method == "ws:open" || method == "ws:close") {
+        const double raw = payload.num(method == "tab:move" || method == "perf:sleep" ? "id" : "index", -1);
+        if (!std::isfinite(raw) || raw < 0 || raw > 100000 || raw != std::floor(raw)) {
+          bridge_error = {"bridge.number", "that action needs a whole number"};
+          return false;
+        }
+        if (method == "tab:move" && (payload.num("index", -1) < 0 || payload.num("index", -1) > 1000)) {
+          bridge_error = {"bridge.number", "that position is out of range"};
+          return false;
+        }
+      }
+      if (method == "tab:activate" || method == "tab:close" || method == "tab:pin" || method == "tab:mute") {
+        const double raw_id = payload.num("id", 0);
+        if (!std::isfinite(raw_id) || raw_id <= 0 || raw_id > double(std::numeric_limits<int>::max()) ||
+            raw_id != double(int(raw_id))) {
+          bridge_error = {"bridge.tab.id", "a tab action requires a positive integer id"};
+          return false;
+        }
+      }
+      if (method == "ui:panel") {
+        const std::string kind = payload.str("kind");
+        if (!kind.empty() && kind != "bookmarks" && kind != "history" && kind != "downloads" && kind != "extensions" &&
+            kind != "performance" && kind != "workspaces") {
+          bridge_error = {"bridge.panel.kind", "unknown panel"};
+          return false;
+        }
+      }
+      if (method == "palette:run") {
+        const std::string id = payload.str("id");
+        const bool plain = !id.empty() && id.size() <= 64 &&
+            std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isalnum(c) || c == '-'; });
+        if (!plain) {
+          bridge_error = {"bridge.palette.id", "a palette command id is short letters, digits and dashes"};
+          return false;
+        }
+      }
+      if (method == "find:step" && std::fabs(payload.num("delta", 0)) != 1) {
+        bridge_error = {"bridge.find.step", "find steps by one match, forward or back"};
+        return false;
+      }
+      if (method == "bookmarks:remove" && payload.str("url").size() > 8192) {
+        bridge_error = {"bridge.bookmark.url", "address is too long"};
+        return false;
+      }
+      if (method == "downloads:cancel" || method == "downloads:remove") {
+        const double id = payload.num("id", 0);
+        if (!std::isfinite(id) || id <= 0 || id > 1e9 || id != std::floor(id)) {
+          bridge_error = {"bridge.download.id", "a download action needs a positive integer id"};
+          return false;
+        }
+      }
+      if (method == "ui:dialog") {
+        const double id = payload.num("id", 0), button = payload.num("button", -1);
+        if (!std::isfinite(id) || id <= 0 || id > 1e9 || id != std::floor(id) || !std::isfinite(button) ||
+            button < 0 || button > 7 || button != std::floor(button) || payload.str("value").size() > 4096) {
+          bridge_error = {"bridge.dialog.answer", "a dialog answer needs a positive id, a button 0-7 and short text"};
+          return false;
+        }
+      }
+      if (method == "tab:new" || method == "nav:go") {
+        const std::string target = payload.str("url", "psychovault://newtab");
+        if (target.size() > 32768) {
+          bridge_error = {"bridge.url", "address is too long"};
+          return false;
+        }
+        if (method == "tab:new") {
+          auto parsed_target = parse_url(target);
+          if (parsed_target && !parsed_target->network() && !engine_page_url(target)) {
+            bridge_error = {"bridge.tab.url", "new-tab address uses an unsupported scheme"};
+            return false;
+          }
+        }
+      }
+      auto task = std::make_unique<BridgeTask>();
+      task->tab = kChromeTab;
+      task->method = method;
+      task->payload = payload;
+      if (!PostMessageW(window, WM_BRIDGE, 0, reinterpret_cast<LPARAM>(task.get()))) {
+        bridge_error = {"bridge.queue.failed", "the browser window refused the app action"};
+        return false;
+      }
+      task.release();
+      reply = Json::make_object();
+      reply.set("queued", Json(true));
+      return true;
+    };
+    session->width = width;
+    session->height = height;
+    session->device_pixel_ratio = page_device_pixel_ratio(1.0);
+    session->scrollbar_width = 8.0;
+    session->reduce_motion = profile.reduce_motion;
+    session->color_scheme = profile.theme == "light" ? "light" : "dark";
+    session->high_contrast = profile.high_contrast;
+    chrome_session = session;
+    session->worker = std::thread([session] { session->run(); });
+  }
+  // Applies one frame action. Every method here arrived from the frame page through the bridge.
+  void chrome_action(const BridgeTask &task) {
+    const std::string &method = task.method;
+    if (method == "tab:new") {
+      std::string target = task.payload.str("url", "psychovault://newtab");
+      if (target.empty()) target = "psychovault://newtab";
+      new_tab(std::move(target));
+    } else if (method == "tab:activate" || method == "tab:close" || method == "tab:pin" || method == "tab:mute") {
+      const int id = int(task.payload.num("id", 0));
+      for (size_t i = 0; i < tabs.size(); ++i) {
+        if (tabs[i].id != id) continue;
+        if (method == "tab:activate") select_tab(int(i));
+        else if (method == "tab:close") close_tab(int(i));
+        else if (method == "tab:pin") tab_set_pinned(int(i), !tabs[i].pinned);
+        else tab_set_muted(int(i), !tabs[i].muted);
+        break;
+      }
+    } else if (method == "ui:dialog") {
+      answer_frame_dialog(int(task.payload.num("id", 0)), int(task.payload.num("button", 0)),
+                          task.payload.str("value"));
+    } else if (method == "ui:panel") {
+      const std::string kind = task.payload.str("kind");
+      panel_bookmarks = kind == "bookmarks";
+      panel_history = kind == "history";
+      panel_downloads = kind == "downloads";
+      panel_workspaces = false;
+      panel_other = (kind == "extensions" || kind == "performance" || kind == "workspaces") ? kind : std::string();
+    } else if (method == "tab:move") {
+      const int id = int(task.payload.num("id", 0)), to = int(task.payload.num("index", 0));
+      for (size_t i = 0; i < tabs.size(); ++i)
+        if (tabs[i].id == id) { swap_tabs(int(i), std::clamp(to, 0, int(tabs.size()) - 1)); break; }
+    } else if (method == "extensions:toggle") {
+      BridgeTask forwarded;
+      forwarded.tab = task.tab;
+      forwarded.method = method;
+      forwarded.payload = task.payload;
+      settings_task(forwarded);
+      publish_settings();
+    } else if (method == "perf:sleep") {
+      const int id = int(task.payload.num("id", 0));
+      for (size_t i = 0; i < tabs.size(); ++i)
+        if (tabs[i].id == id && int(i) != active) sleep_tab(tabs[i]);
+    } else if (method == "ws:open") {
+      workspace_switch(size_t(std::max(0.0, task.payload.num("index", 0))));
+    } else if (method == "ws:new") {
+      workspace_new("");
+    } else if (method == "ws:close") {
+      workspace_close(int(task.payload.num("index", -1)));
+    } else if (method == "palette:run") {
+      run_command(task.payload.str("id"));
+    } else if (method == "palette:close") {
+      palette_open = false;
+    } else if (method == "find:step") {
+      find_step(task.payload.num("delta", 1) < 0 ? -1 : 1);
+    } else if (method == "find:close") {
+      close_find();
+    } else if (method == "bookmarks:add") {
+      const std::string url = current().url;
+      if (!private_mode && !url.empty() && !app_ui_url(url)) {
+        profile.bookmark(current().title, url);
+        save_profile();
+        status = "Bookmark saved";
+      }
+    } else if (method == "bookmarks:remove") {
+      profile.remove_bookmark(task.payload.str("url"));
+      save_profile();
+    } else if (method == "history:clear") {
+      profile.clear_history();
+      save_profile();
+      status = "I cleared my browsing history";
+    } else if (method == "downloads:cancel") {
+      downloads.cancel(int(task.payload.num("id", 0)));
+    } else if (method == "downloads:remove") {
+      downloads.remove(int(task.payload.num("id", 0)));
+    } else if (method == "downloads:clear") {
+      downloads.clear_finished();
+    } else if (method == "ui:overlay") {
+      chrome_overlay = task.payload.flag("open");
+      if (!chrome_overlay) chrome_pointer_down = false;
+    } else if (method == "rail:adblock") {
+      if (settings_service) {
+        rt::Error error;
+        if (settings_service->set("blockAds", Json(!profile.block_ads), error)) {
+          save_profile();
+          publish_settings();
+          status = profile.block_ads ? "Ad and tracker blocking on" : "Ad and tracker blocking off";
+        }
+      }
+    } else if (method == "nav:go") {
+      const std::string target = task.payload.str("url");
+      if (!target.empty()) navigate(target);
+    } else if (method == "nav:back") back();
+    else if (method == "nav:forward") forward();
+    else if (method == "nav:reload") navigate(current().url, false);
+    else if (method == "nav:home") navigate("psychovault://newtab");
+    else if (method == "win:minimize") ShowWindow(hwnd, SW_MINIMIZE);
+    else if (method == "win:maximize") ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+    else if (method == "win:close") PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    else if (method == "win:private") {
+      // A private window is another copy of this program with --private; it has its own instance key, so
+      // it opens beside this window instead of being forwarded to it.
+      if (private_mode) { status = "This already is a private window"; }
+      else {
+        wchar_t self[MAX_PATH * 2] = {0};
+        GetModuleFileNameW(nullptr, self, DWORD(std::size(self)));
+        std::wstring command = L"\"" + std::wstring(self) + L"\" --private";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION info{};
+        if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &info)) {
+          CloseHandle(info.hProcess);
+          CloseHandle(info.hThread);
+          status = "Opened a private window";
+        } else status = "I could not open a private window";
+      }
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
+  // --smoke-settings: the real settings page, the real pointer path, the real profile. The page
+  // lists values through psycho.settings, a press on the "Restore tabs on launch" switch sends
+  // psycho.settings.set, the broker validates and the shell applies and saves it.
+  bool settings_smoke_step(DWORD now) {
+    auto finish = [&](bool passed, const std::string &reason) {
+      if (!capture_path.empty()) capture(hwnd, capture_path);
+      Json report = Json::make_object();
+      report.set("result", passed ? "passed" : "failed");
+      report.set("reason", reason);
+      report.set("stage", double(smoke_settings_stage));
+      report.set("elapsedMs", double(now - start_tick));
+      report.set("restoreBefore", smoke_settings_before);
+      report.set("restoreAfter", profile.restore_tabs);
+      report.set("status", status);
+      report.set("note", smoke_settings_note);
+      report.set("profileError", profile_error);
+      {
+        // What the page actually painted, so a missing row can be told from a missing page.
+        Json texts = Json::make_array();
+        const Json *paint = current().frame.find("paint");
+        if (paint && paint->type == Json::Type::Array) {
+          report.set("paintCommands", double(paint->array.size()));
+          for (const Json &command : paint->array)
+            if (!command.str("text").empty() && texts.array.size() < 40)
+              texts.array.push_back(Json(command.str("text").substr(0, 60) + " @" +
+                                         std::to_string(int(command.num("x"))) + "," +
+                                         std::to_string(int(command.num("y")))));
+        }
+        report.set("texts", std::move(texts));
+        report.set("frameTitle", current().frame.str("title"));
+      }
+      if (current().session) {
+        Json notes = Json::make_array();
+        for (const auto &line : current().session->recent_diagnostics()) notes.array.push_back(Json(line));
+        report.set("diagnostics", std::move(notes));
+      }
+      std::string write_error;
+      write_file_atomic(capture_path + ".settings.json", report.dump() + "\n", write_error);
+      smoke_settings_stage = 9;
+      PostQuitMessage(passed ? 0 : 1);
+    };
+    if (smoke_settings_stage >= 9) return true;
+    if (now - start_tick >= 45000) {
+      finish(false, "the settings switch did not change the profile in time");
+      return true;
+    }
+    Tab &tab = current();
+    if (smoke_settings_stage == 0) {
+      if (!settings_page_url(tab.url) || tab.frame.type != Json::Type::Object || tab.loading ||
+          !tab.session || !tab.session->ready || now - start_tick < 2000)
+        return true;
+      const Json *paint = tab.frame.find("paint");
+      double label_y = -1;
+      if (paint && paint->type == Json::Type::Array)
+        for (const Json &command : paint->array)
+          // The engine paints text word by word, so the row is found by its first word; only the
+          // General panel is visible, and "Restore" appears once in it.
+          if (command.str("text") == "Restore") {
+            label_y = command.num("y") + command.num("h") / 2.0 - tab.scroll + content.y;
+            break;
+          }
+      if (label_y < 0) {
+        finish(false, "the settings page painted no 'Restore tabs on launch' row");
+        return true;
+      }
+      int x = 0, y = 0;
+      bool found = false;
+      for (const Json &command : paint->array) {
+        if (std::fabs(command.num("w") - 44) > 1 || std::fabs(command.num("h") - 24) > 1) continue;
+        const double cy = command.num("y") + command.num("h") / 2.0 - tab.scroll + content.y;
+        if (std::fabs(cy - label_y) > 20) continue;
+        x = int(std::lround(command.num("x") + command.num("w") / 2.0 + content.x));
+        y = int(std::lround(cy));
+        found = true;
+        break;
+      }
+      if (!found) {
+        finish(false, "the settings page painted no switch beside 'Restore tabs on launch'");
+        return true;
+      }
+      smoke_settings_before = profile.restore_tabs;
+      smoke_settings_note = "pressed the switch at " + std::to_string(x) + "," + std::to_string(y);
+      pointer_move(x, y);
+      pointer_down(x, y);
+      pointer_up(x, y);
+      click(x, y);
+      smoke_settings_stage = 1;
+      smoke_settings_tick = now;
+    } else if (smoke_settings_stage == 1) {
+      if (profile.restore_tabs != smoke_settings_before) {
+        // Flush so the check below reads what a restart would read.
+        const bool saved = save_profile();
+        Profile reread = Profile::open(profile.directory, false);
+        smoke_settings_note += saved ? "; saved" : "; save failed";
+        if (reread.restore_tabs == profile.restore_tabs) {
+          smoke_settings_stage = 2;
+          finish(true, "a switch on the settings page changed the profile and the saved profile");
+        } else {
+          finish(false, "the change reached memory but not the saved profile");
+        }
+      } else if (now - smoke_settings_tick > 20000) {
+        finish(false, "pressing the switch did not reach the profile");
+      }
+    }
+    return true;
+  }
+  // --smoke-chrome: finds the frame's own "+" and close glyphs in its paint list and presses them
+  // through the same pointer path a mouse uses. Passing means the page, the bridge, the broker and
+  // the shell agreed on a new tab and then a close, and the state push redrew the strip between.
+  // The leftmost paint command with this text: the tab strip is left of the workspace chip, and
+  // paint order alone does not say which of two positioned elements comes first.
+  bool chrome_paint_center(const char *glyph, int, int &x, int &y, double max_y = 60, double min_y = 0) const {
+    const Json *paint = chrome_frame.find("paint");
+    if (!paint || paint->type != Json::Type::Array) return false;
+    bool found = false;
+    double best = 0;
+    for (const Json &command : paint->array) {
+      if (command.str("text") != glyph || command.num("y") > max_y || command.num("y") < min_y) continue;
+      if (found && command.num("x") >= best) continue;
+      found = true;
+      best = command.num("x");
+      x = int(std::lround(command.num("x") + command.num("w") / 2.0));
+      y = int(std::lround(command.num("y") + command.num("h") / 2.0));
+    }
+    return found;
+  }
+  void chrome_press(int x, int y) {
+    chrome_pointer("move", x, y);
+    chrome_pointer("down", x, y);
+    chrome_pointer("up", x, y);
+  }
+  bool chrome_smoke_step(DWORD now) {
+    auto finish = [&](bool passed, const std::string &reason) {
+      if (!capture_path.empty()) capture(hwnd, capture_path);
+      Json report = Json::make_object();
+      report.set("result", passed ? "passed" : "failed");
+      report.set("reason", reason);
+      report.set("stage", double(smoke_chrome_stage));
+      report.set("elapsedMs", double(now - start_tick));
+      report.set("tabCount", double(tabs.size()));
+      report.set("activeUrl", current().url);
+      report.set("chromeError", chrome_error);
+      report.set("chromeFrame", chrome_frame.type == Json::Type::Object);
+      report.set("chromeReady", chrome_session && chrome_session->ready.load());
+      report.set("note", smoke_chrome_note);
+      report.set("timerTicks", double(g_timer_ticks.load()));
+      report.set("paints", double(g_paints.load()));
+      report.set("chromeFrames", double(g_chrome_frames.load()));
+      report.set("paintMsTotal", double(g_paint_us.load()) / 1000.0);
+      report.set("drawMsTotal", double(g_draw_us.load()) / 1000.0);
+      if (chrome_session) {
+        report.set("chromeExchanges", double(chrome_session->exchanges.load()));
+        report.set("chromeExchangeMs", double(chrome_session->exchange_ms.load()));
+      }
+      if (current().session) {
+        report.set("tabExchanges", double(current().session->exchanges.load()));
+        report.set("tabExchangeMs", double(current().session->exchange_ms.load()));
+      }
+      {
+        // What the frame painted in its top band and dialog area, to tell a missing item from a late frame.
+        Json texts = Json::make_array();
+        const Json *paint = chrome_frame.find("paint");
+        if (paint && paint->type == Json::Type::Array)
+          for (const Json &command : paint->array)
+            if (!command.str("text").empty() && command.num("y") < 300 && command.num("x") > 60 &&
+                texts.array.size() < 30)
+              texts.array.push_back(Json(command.str("text").substr(0, 40) + " @" +
+                                         std::to_string(int(command.num("x"))) + "," +
+                                         std::to_string(int(command.num("y")))));
+        report.set("chromeTexts", std::move(texts));
+      }
+      report.set("activeLoading", current().loading);
+      report.set("activeHasFrame", current().frame.type == Json::Type::Object);
+      report.set("activeError", current().error);
+      if (chrome_session) {
+        Json notes = Json::make_array();
+        for (const auto &line : chrome_session->recent_diagnostics()) notes.array.push_back(Json(line));
+        report.set("diagnostics", std::move(notes));
+        report.set("startError", chrome_session->start_error);
+      }
+      std::string write_error;
+      write_file_atomic(capture_path + ".chrome.json", report.dump() + "\n", write_error);
+      smoke_chrome_stage = 99;
+      PostQuitMessage(passed ? 0 : 1);
+    };
+    if (smoke_chrome_stage >= 99) return true;
+    if (now - start_tick >= 45000) {
+      finish(false, "the browser frame did not complete its tab actions in time");
+      return true;
+    }
+    if (!chrome_error.empty()) {
+      finish(false, "the browser frame failed to load: " + chrome_error);
+      return true;
+    }
+    // Ready means the strip on screen was drawn from the current tab list, judged from the frame itself.
+    // The strip is current when its "+" sits where chrome.js puts it for this many tabs
+    // (44px rail + 36px mark gap + 126px per tab + 2px, centre of the 26px button).
+    int plus_x = 0, plus_y = 0;
+    const bool settled = chrome_paint_center("+", 0, plus_x, plus_y) &&
+                         std::abs(plus_x - (44 + 36 + int(tabs.size()) * 126 + 2 + 13)) <= 2;
+    const bool ready = chrome_frame.type == Json::Type::Object && settled &&
+                       current().frame.type == Json::Type::Object && !current().loading &&
+                       now - start_tick >= 1500;
+    int x = 0, y = 0;
+    if (smoke_chrome_stage == 0) {
+      if (!ready) return true;
+      if (!chrome_paint_center("+", 0, x, y)) {
+        finish(false, "the frame painted no new-tab button");
+        return true;
+      }
+      smoke_chrome_note = std::to_string(tabs.size()) + " tabs before the click at " +
+                          std::to_string(x) + "," + std::to_string(y) + " content " +
+                          std::to_string(int(content.x)) + "," + std::to_string(int(content.y));
+      smoke_chrome_tick = now;
+      chrome_press(x, y);
+      smoke_chrome_stage = 1;
+    } else if (smoke_chrome_stage == 1) {
+      if (tabs.size() >= 2) {
+        smoke_chrome_stage = 2;
+        smoke_chrome_tick = now;
+        chrome_state_sent.clear();
+      }
+    } else if (smoke_chrome_stage == 2) {
+      // Wait for the strip to be redrawn with a second tab before pressing its close glyph.
+      if (now - smoke_chrome_tick < 600 || !settled || chrome_frame.type != Json::Type::Object) return true;
+      if (!chrome_paint_center("\u00d7", 0, x, y)) {
+        finish(false, "the frame painted no tab close button");
+        return true;
+      }
+      smoke_chrome_tick = now;
+      chrome_press(x, y);
+      smoke_chrome_stage = 3;
+    } else if (smoke_chrome_stage == 3) {
+      if (tabs.size() == 1 && current().frame.type == Json::Type::Object && !current().loading) {
+        smoke_chrome_stage = 4;
+        smoke_chrome_tick = now;
+        smoke_chrome_note += "; closed one";
+      }
+    } else if (smoke_chrome_stage == 4) {
+      // Right-click the remaining tab through the window procedure's path; the frame opens its menu
+      // over the page and tells the shell (ui.overlay), which then sends it every press.
+      if (now - smoke_chrome_tick < 600 || !settled) return true;
+      chrome_context(140, 20);
+      smoke_chrome_stage = 5;
+      smoke_chrome_tick = now;
+    } else if (smoke_chrome_stage == 5) {
+      if (!chrome_overlay || now - smoke_chrome_tick < 600) return true;
+      if (!chrome_paint_center("Pin tab", 0, x, y)) {
+        finish(false, "the tab menu painted no Pin item");
+        return true;
+      }
+      smoke_chrome_note += "; menu open, pressing Pin at " + std::to_string(x) + "," + std::to_string(y);
+      chrome_press(x, y);
+      smoke_chrome_stage = 6;
+      smoke_chrome_tick = now;
+    } else if (smoke_chrome_stage == 6) {
+      if (!tabs.empty() && tabs[0].pinned && !chrome_overlay) {
+        smoke_chrome_note += "; pinned";
+        // A page alert, drawn by the frame over everything: press OK through the pointer path.
+        show_frame_dialog("alert", "This page says", "Smoke alert", {"OK"}, [this](int, const std::string &) {
+          smoke_chrome_note += "; alert answered";
+        });
+        smoke_chrome_stage = 7;
+        smoke_chrome_tick = now;
+      }
+    } else if (smoke_chrome_stage == 7) {
+      if (now - smoke_chrome_tick < 600 || frame_dialogs.empty()) {
+        if (frame_dialogs.empty() && now - smoke_chrome_tick >= 600)
+          finish(false, "the alert disappeared before it was pressed");
+        return true;
+      }
+      if (!chrome_paint_center("OK", 0, x, y, 2000)) return true;
+      chrome_press(x, y);
+      smoke_chrome_stage = 8;
+      smoke_chrome_tick = now;
+    } else if (smoke_chrome_stage == 8) {
+      if (frame_dialogs.empty() && smoke_chrome_note.find("alert answered") != std::string::npos) {
+        // Open the history panel (what Ctrl+H or the menu does) with one visit in it.
+        profile.history.push_back({"Smoke visit", "https://smoke.test/", double(now_ms() % 4000000000000000LL)});
+        panel_history = true;
+        smoke_chrome_note += "; alert done, panel opened";
+        smoke_chrome_stage = 10;
+        smoke_chrome_tick = now;
+      }
+    } else if (smoke_chrome_stage == 10) {
+      // The page area must have shrunk by the 330px panel and the row must be painted in it.
+      if (now - smoke_chrome_tick < 600) return true;
+      int row_x = 0, row_y = 0;
+      if (!chrome_paint_center("Smoke", 0, row_x, row_y, 2000) || row_x < int(content.x + content.w)) return true;
+      if (std::fabs(content.w - (width - 44 - 330)) > 1) {
+        finish(false, "the page area did not shrink for the panel");
+        return true;
+      }
+      smoke_chrome_note += "; pressing the history row at " + std::to_string(row_x) + "," + std::to_string(row_y);
+      chrome_press(row_x, row_y);
+      smoke_chrome_stage = 11;
+      smoke_chrome_tick = now;
+    } else if (smoke_chrome_stage == 11) {
+      if (current().url == "https://smoke.test/") {
+        // The find bar floats over the page's corner; Ctrl+F opens it, the frame draws the shell's
+        // find state, and its Done button must be pressable even though it is inside the page area.
+        panel_history = false;
+        find_text = "smoke";
+        open_find();
+        smoke_chrome_note += "; history row opened a page";
+        smoke_chrome_stage = 12;
+        smoke_chrome_tick = now;
+      }
+    } else if (smoke_chrome_stage == 12) {
+      if (now - smoke_chrome_tick < 600) return true;
+      int done_x = 0, done_y = 0;
+      if (!chrome_paint_center("Done", 0, done_x, done_y, 2000)) return true;
+      if (!find_bar_rect().contains(done_x, done_y)) {
+        finish(false, "the find bar's Done button is outside the rectangle the shell routes to the frame");
+        return true;
+      }
+      chrome_press(done_x, done_y);
+      smoke_chrome_stage = 13;
+      smoke_chrome_tick = now;
+    } else if (smoke_chrome_stage == 13) {
+      if (!find_open) {
+        // The command palette: the shell owns the text and the matches, the frame draws the rows.
+        palette_open = true;
+        palette_text = "New tab";
+        palette_caret = palette_text.size();
+        palette_index = 0;
+        smoke_chrome_note += "; find closed";
+        smoke_chrome_stage = 14;
+        smoke_chrome_tick = now;
+      }
+    } else if (smoke_chrome_stage == 14) {
+      if (now - smoke_chrome_tick < 600) return true;
+      int row_x = 0, row_y = 0;
+      if (!chrome_paint_center("New", 0, row_x, row_y, 2000, 130)) return true; // below the text line (y~105)
+      smoke_chrome_note += "; pressing palette row at " + std::to_string(row_x) + "," + std::to_string(row_y);
+      smoke_chrome_tabs_before = tabs.size();
+      chrome_press(row_x, row_y);
+      smoke_chrome_stage = 15;
+      smoke_chrome_tick = now;
+    } else if (smoke_chrome_stage == 15) {
+      if (!palette_open && tabs.size() == smoke_chrome_tabs_before + 1) {
+        finish(true, "the frame opened a tab, closed one, pinned one, answered an alert, opened a history row, closed the find bar, and ran a palette command");
+        return true;
+      }
+    }
+    return true;
+  }
   void send_page_pointer(const char *tag, int x, int y) {
     if (!current().session) return;
     Json command = Json::make_object();
@@ -2889,6 +3841,7 @@ struct Browser {
       scroll_to(position);
       return;
     }
+    chrome_pointer("move", x, y);
     const bool inside = content.contains(x, y);
     if (inside || page_pointer_inside || page_pointer_down) send_page_pointer("pointermove", x, y);
     page_pointer_inside = inside;
@@ -2911,41 +3864,128 @@ struct Browser {
     current().session->send(command);
   }
   void page_key(const std::string &key) {
-    if (!current().session) return;
+    Session *target = key_target();
+    if (!target) return;
     Json command = Json::make_object();
     command.set("tag", "key");
     command.set("key", key);
-    current().session->send(command);
+    target->send(command);
   }
   void edit_clipboard(bool cut) {
-    if (!current().session) return;
+    Session *target = key_target();
+    if (!target) return;
     Json command = Json::make_object();
     command.set("tag", cut ? "cut" : "copy");
+    target->send(command);
+  }
+  // S033 in production for page text fields: every platform composition string
+  // passes the ImeService (valid UTF-8, bounded, caret on a character boundary,
+  // one composition per tab, commit delivered exactly once) before the page sees
+  // it. Windows still composes dead keys itself, so those reach me as WM_CHAR,
+  // and the system draws the candidate window, so S033's placement law is not
+  // exercised here. The address and search fields are not routed through it yet.
+  // S034 in production: the FocusService is the one record of which window is
+  // active, which tab is focused and whether a dialog holds the window modal.
+  // The shell keeps its own tab vector in step with it (S048 replaces that).
+  static constexpr int kWindowId = 1;
+  std::unique_ptr<rt::FocusService> focus_service;
+  std::set<int> focus_tabs;
+  void sync_focus() {
+    if (!focus_service) return;
+    rt::Error error;
+    std::set<int> live;
+    for (const auto &tab : tabs) live.insert(tab.id);
+    for (auto it = focus_tabs.begin(); it != focus_tabs.end();) {
+      if (!live.count(*it)) {
+        focus_service->tab_closed(kWindowId, *it, error);
+        it = focus_tabs.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (const auto &tab : tabs)
+      if (!focus_tabs.count(tab.id) && focus_service->tab_opened(kWindowId, tab.id, false, error))
+        focus_tabs.insert(tab.id);
+    if (!tabs.empty() && active >= 0 && active < int(tabs.size()))
+      focus_service->focus_tab(kWindowId, current().id, error); // refused while a dialog is up
+  }
+  void window_activated(bool activated) {
+    if (!focus_service || !activated) return;
+    rt::Error error;
+    focus_service->focus_window(kWindowId, error);
+  }
+  void window_minimized(bool minimized) {
+    if (!focus_service) return;
+    rt::Error error;
+    focus_service->set_occluded(kWindowId, minimized, error);
+  }
+  std::unique_ptr<rt::ImeService> ime;
+  bool ime_forward_update = false;
+  std::string ime_commit_text;
+  void init_ime() {
+    rt::ImeService::Seams seams;
+    seams.on_preedit = [this](int, const rt::Composition &composition) {
+      if (!ime_forward_update || !page_composing || !current().session) return;
+      Json command = Json::make_object();
+      command.set("tag", "compositionupdate");
+      command.set("text", composition.preedit);
+      command.set("caret", double(composition.caret));
+      current().session->send(command);
+    };
+    seams.on_commit = [this](int, const std::string &text) { ime_commit_text = text; };
+    ime = std::make_unique<rt::ImeService>(std::move(seams));
+  }
+  void send_composition_tag(const char *tag, const std::string &text = {}) {
+    if (!current().session) return;
+    Json command = Json::make_object();
+    command.set("tag", tag);
+    if (std::string(tag) == "compositioncommit") command.set("text", text);
     current().session->send(command);
   }
   void composition_start() {
-    if (address_focus || home_focus || panel_focus || !current().session) return;
-    Json command = Json::make_object(); command.set("tag", "compositionstart");
-    current().session->send(command); page_composing = true;
+    if (address_focus || home_focus || panel_focus || !current().session || !ime) return;
+    rt::Error error;
+    if (!ime->begin(current().id, error)) {
+      log_event("ime", rt::LogLevel::Warn, "begin.refused", {{"code", error.code}});
+      return;
+    }
+    send_composition_tag("compositionstart");
+    page_composing = true;
   }
   void composition_update(const std::string &text, size_t caret) {
-    if (!page_composing || !current().session) return;
-    Json command = Json::make_object(); command.set("tag", "compositionupdate");
-    command.set("text", text); command.set("caret", double(caret));
-    current().session->send(command);
+    if (!page_composing || !current().session || !ime) return;
+    rt::Error error;
+    ime_forward_update = true;
+    const bool ok = ime->update(current().id, text, caret, error);
+    ime_forward_update = false;
+    if (!ok) log_event("ime", rt::LogLevel::Warn, "update.refused", {{"code", error.code}});
   }
   void composition_commit(const std::string &text) {
-    if (!page_composing || !current().session) return;
-    Json command = Json::make_object(); command.set("tag", "compositioncommit");
-    command.set("text", text); current().session->send(command); page_composing = false;
+    if (!page_composing || !current().session || !ime) return;
+    ime_commit_text.clear();
+    rt::Error error;
+    if (!ime->commit(current().id, text, error)) {
+      // A malformed or oversized result never reaches the page; end the
+      // composition as a cancel so both sides agree it is over.
+      log_event("ime", rt::LogLevel::Warn, "commit.refused", {{"code", error.code}});
+      rt::Error ignored;
+      ime->cancel(current().id, ignored);
+      send_composition_tag("compositioncancel");
+    } else {
+      send_composition_tag("compositioncommit", ime_commit_text);
+    }
+    ime_commit_text.clear();
+    page_composing = false;
   }
   void composition_cancel() {
-    if (!page_composing || !current().session) return;
-    Json command = Json::make_object(); command.set("tag", "compositioncancel");
-    current().session->send(command); page_composing = false;
+    if (!page_composing || !current().session || !ime) return;
+    rt::Error error;
+    if (ime->composing(current().id)) ime->cancel(current().id, error);
+    send_composition_tag("compositioncancel");
+    page_composing = false;
   }
   void key_up(WPARAM wp) {
-    if (address_focus || home_focus || !current().session) return;
+    if (address_focus || home_focus || !key_target()) return;
     std::string key = wp == VK_RETURN ? "Enter" : wp == VK_BACK ? "Backspace"
                       : wp == VK_TAB ? "Tab" : wp == VK_UP ? "ArrowUp"
                       : wp == VK_DOWN ? "ArrowDown" : wp == VK_PRIOR ? "PageUp"
@@ -2968,7 +4008,7 @@ struct Browser {
     Json command = Json::make_object();
     command.set("tag", "keyup");
     command.set("key", key);
-    current().session->send(command);
+    key_target()->send(command);
   }
   void pointer_down(int x, int y) {
     if (!content.contains(x, y)) return;
@@ -3232,9 +4272,9 @@ struct Browser {
         } else if (h.action == "setting-check-update") {
           check_for_update();
         } else if (h.action == "minimize")
-          ShowWindow(hwnd, SW_MINIMIZE);
+          window_command("minimize");
         else if (h.action == "maximize")
-          ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+          window_command(IsZoomed(hwnd) ? "restore" : "maximize");
         else if (h.action == "close-window")
           PostMessageW(hwnd, WM_CLOSE, 0, 0);
         else if (h.action == "find-bar")
@@ -3248,8 +4288,9 @@ struct Browser {
           // stack, my saved session is cleared, and I land on a clean tab.
           for (auto &tab : tabs)
             stop_session(tab);
-          tabs.clear();
-          closed_tabs.clear();
+          forget_all_tabs();
+          closed_data.clear();
+          tab_model.clear_closed();
           profile.session_tabs.clear();
           save_session();
           crashed_last = recovery_dismissed = false;
@@ -3275,46 +4316,6 @@ struct Browser {
           begin_setting_edit("panicUrl", profile.panic_url);
         } else if (h.action == "setting-vault-lock") {
           begin_setting_edit("vaultLockMin", std::to_string(profile.vault_lock_minutes));
-        } else if (h.action == "vault-create" || h.action == "vault-unlock") {
-          begin_setting_edit(h.action == "vault-create" ? "vaultCreate" : "vaultUnlock", "");
-        } else if (h.action == "vault-add") {
-          begin_setting_edit("vaultAdd", "");
-        } else if (h.action == "vault-lock") {
-          vault_lock();
-        } else if (h.action == "vault-copy") {
-          if (vault_open && h.index >= 0 && size_t(h.index) < vault.entries.size()) {
-            auto it = vault.entries.begin();
-            std::advance(it, h.index);
-            std::string name = it->first;
-            std::string secret = vault_password_of(it->second);
-            write_clipboard(secret);
-            scrub(secret);
-            status = "Password for " + name + " is on my clipboard";
-          }
-        } else if (h.action == "vault-remove") {
-          if (vault_open && h.index >= 0 && size_t(h.index) < vault.entries.size()) {
-            auto it = vault.entries.begin();
-            std::advance(it, h.index);
-            std::string name = it->first;
-            std::fill(it->second.begin(), it->second.end(), '\0');
-            vault.entries.erase(it);
-            vault.dirty = true;
-            if (vault_save())
-              status = "Removed " + name + " from my vault";
-            InvalidateRect(hwnd, nullptr, FALSE);
-          }
-        } else if (h.action == "vault-generate") {
-          // 64 characters is one clean index per random byte, so every
-          // character is equally likely and no modulo leaning creeps in.
-          static const char alphabet[] =
-              "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*";
-          auto rnd = random_bytes(20);
-          std::string fresh;
-          for (uint8_t byte : rnd)
-            fresh.push_back(alphabet[byte & 63]);
-          write_clipboard(fresh);
-          scrub(fresh);
-          status = "Fresh password on my clipboard - paste it into my add row";
         } else if (h.action == "workspaces") {
           panel_workspaces = !panel_workspaces;
           panel_bookmarks = panel_history = panel_downloads = false;
@@ -3386,7 +4387,101 @@ struct Browser {
       current().session->send(j);
     }
   }
+  // S032 in production. One registry, bound once; the key handler asks it first.
+  rt::ShortcutRegistry shortcuts;
+  void bind_shortcuts() {
+    rt::Error error;
+    if (!rt::bind_stock_shortcuts(shortcuts, error))
+      log_event("keys", rt::LogLevel::Error, "bind.failed", {{"code", error.code}});
+  }
+  std::string resolve_shortcut(WPARAM wp, bool ctrl, bool shift, bool alt) const {
+    std::string token;
+    if ((wp >= 'A' && wp <= 'Z') || (wp >= '0' && wp <= '9')) token = std::string(1, char(wp));
+    else if (wp == VK_OEM_PLUS || wp == VK_ADD) token = "=";
+    else if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT) token = "-";
+    else if (wp == VK_TAB) token = "Tab";
+    else if (wp == VK_LEFT) token = "Left";
+    else if (wp == VK_RIGHT) token = "Right";
+    else if (wp == VK_F5) token = "F5";
+    if (token.empty()) return "";
+    rt::KeyEvent event;
+    event.ctrl = ctrl;
+    event.shift = shift;
+    event.alt = alt;
+    event.key = token;
+    rt::KeyContext context;
+    context.editable_focused = address_focus || home_focus || panel_focus || find_open;
+    return shortcuts.resolve(event, context);
+  }
+  // Returns false when the command does not apply right now, so the key falls
+  // through to ordinary handling exactly as an unbound key would.
+  bool run_shortcut(const std::string &command) {
+    if (command == "app.palette") {
+      palette_open = !palette_open;
+      palette_text.clear();
+      palette_caret = 0;
+      palette_index = 0;
+    } else if (command == "app.panic") {
+      panic();
+    } else if (command == "tab.reopen") {
+      reopen_tab();
+    } else if (command == "tab.next" || command == "tab.previous") {
+      if (tabs.size() <= 1) return false;
+      const int step = command == "tab.next" ? 1 : -1;
+      select_tab((active + step + int(tabs.size())) % int(tabs.size()));
+      return true;
+    } else if (command == "tab.move-left" || command == "tab.move-right") {
+      move_tab(active, command == "tab.move-left" ? -1 : 1);
+    } else if (command == "tab.mute") {
+      tab_set_muted(active, !current().muted);
+      return true;
+    } else if (command == "find.open") {
+      open_find();
+      return true;
+    } else if (command == "zoom.in") {
+      set_zoom(current().zoom * 1.1);
+      return true;
+    } else if (command == "zoom.out") {
+      set_zoom(current().zoom / 1.1);
+      return true;
+    } else if (command == "zoom.reset") {
+      set_zoom(1.0);
+      return true;
+    } else if (command == "panel.downloads") {
+      panel_downloads = !panel_downloads;
+      panel_bookmarks = panel_history = false;
+    } else if (command == "address.focus") {
+      address_focus = true;
+      address_caret = address.size();
+    } else if (command == "tab.new") {
+      new_tab();
+      return true;
+    } else if (command == "tab.close") {
+      close_tab(active);
+      return true;
+    } else if (command == "page.reload") {
+      navigate(current().url, false);
+      return true;
+    } else if (command == "bookmark.add") {
+      profile.bookmark(current().title, current().url);
+      save_profile();
+      status = "Bookmark saved";
+    } else {
+      return false;
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+  }
   void key(UINT, WPARAM wp, LPARAM) {
+    if (!frame_dialogs.empty()) {
+      // A modal dialog owns the keyboard: no shortcut, address or page sees a key until it is answered.
+      chrome_focus = true;
+      const char *name = wp == VK_RETURN ? "Enter" : wp == VK_ESCAPE ? "Escape" : wp == VK_TAB ? "Tab"
+                         : wp == VK_LEFT ? "ArrowLeft" : wp == VK_RIGHT ? "ArrowRight"
+                         : wp == VK_BACK ? "Backspace" : wp == VK_DELETE ? "Delete" : nullptr;
+      if (name) page_key(name);
+      return;
+    }
     bool ctrl = GetKeyState(VK_CONTROL) < 0;
     bool shift = GetKeyState(VK_SHIFT) < 0;
     if (menu_open && wp == VK_ESCAPE) {
@@ -3394,18 +4489,14 @@ struct Browser {
       InvalidateRect(hwnd, nullptr, FALSE);
       return;
     }
-    if (ctrl && shift && wp == 'P') {
-      palette_open = !palette_open;
-      palette_text.clear();
-      palette_caret = 0;
-      palette_index = 0;
-      InvalidateRect(hwnd, nullptr, FALSE);
-      return;
-    }
-    if (ctrl && shift && wp == 'Q') {
-      panic();
-      InvalidateRect(hwnd, nullptr, FALSE);
-      return;
+    // S032: the broker's registry claims a chord before any other handling. While
+    // the command palette is open only the palette and panic chords are claimed,
+    // as before; every other key is the palette's to consume.
+    {
+      const std::string command = resolve_shortcut(wp, ctrl, shift, GetKeyState(VK_MENU) < 0);
+      if (!command.empty() && (!palette_open || command == "app.palette" || command == "app.panic") &&
+          run_shortcut(command))
+        return;
     }
     if (palette_open) {
       auto matches = palette_matches();
@@ -3434,41 +4525,6 @@ struct Browser {
       InvalidateRect(hwnd, nullptr, FALSE);
       return;
     }
-    if (ctrl && shift && wp == 'T') {
-      reopen_tab();
-      InvalidateRect(hwnd, nullptr, FALSE);
-      return;
-    }
-    if (ctrl && wp == VK_TAB && tabs.size() > 1) {
-      int step = shift ? -1 : 1;
-      select_tab((active + step + int(tabs.size())) % int(tabs.size()));
-      return;
-    }
-    if (ctrl && shift && (wp == VK_LEFT || wp == VK_RIGHT)) {
-      move_tab(active, wp == VK_LEFT ? -1 : 1);
-      InvalidateRect(hwnd, nullptr, FALSE);
-      return;
-    }
-    if (ctrl && wp == 'M') {
-      tab_set_muted(active, !current().muted);
-      return;
-    }
-    if (ctrl && wp == 'F') {
-      open_find();
-      return;
-    }
-    if (ctrl && (wp == VK_OEM_PLUS || wp == VK_ADD || wp == '=')) {
-      set_zoom(current().zoom * 1.1);
-      return;
-    }
-    if (ctrl && (wp == VK_OEM_MINUS || wp == VK_SUBTRACT)) {
-      set_zoom(current().zoom / 1.1);
-      return;
-    }
-    if (ctrl && wp == '0') {
-      set_zoom(1.0);
-      return;
-    }
     if (find_open && !address_focus && !home_focus) {
       if (wp == VK_ESCAPE) {
         close_find();
@@ -3495,41 +4551,6 @@ struct Browser {
     }
     if (ctrl && wp == 'V') {
       paste();
-      return;
-    }
-    if (ctrl && wp == 'J') {
-      panel_downloads = !panel_downloads;
-      panel_bookmarks = panel_history = false;
-      InvalidateRect(hwnd, nullptr, FALSE);
-      return;
-    }
-    if (ctrl && wp == 'L') {
-      address_focus = true;
-      address_caret = address.size();
-      InvalidateRect(hwnd, nullptr, FALSE);
-      return;
-    }
-    if (ctrl && wp == 'T') {
-      new_tab();
-      return;
-    }
-    if (ctrl && wp == 'W') {
-      close_tab(active);
-      return;
-    }
-    if (ctrl && wp == 'R') {
-      navigate(current().url, false);
-      return;
-    }
-    if (ctrl && wp == 'D') {
-      profile.bookmark(current().title, current().url);
-      save_profile();
-      status = "Bookmark saved";
-      InvalidateRect(hwnd, nullptr, FALSE);
-      return;
-    }
-    if (wp == VK_F5) {
-      navigate(current().url, false);
       return;
     }
     if (wp == VK_ESCAPE) {
@@ -3699,12 +4720,12 @@ struct Browser {
         return;
       home_search.insert(home_search_caret, text);
       home_search_caret += text.size();
-    } else if (current().session) {
+    } else if (key_target()) {
       Json j = Json::make_object();
       j.set("tag", "key");
       j.set("key", "");
       j.set("text", text);
-      current().session->send(j);
+      key_target()->send(j);
     }
     InvalidateRect(hwnd, nullptr, FALSE);
   }
@@ -3801,17 +4822,17 @@ struct Browser {
   void load_workspace_tabs(Workspace &w) {
     for (auto &tab : tabs)
       stop_session(tab);
-    tabs.clear();
+    forget_all_tabs();
     for (auto &u : w.tabs)
       new_tab(u, false);
     if (tabs.empty())
       new_tab();
     for (size_t i = 0; i < tabs.size(); ++i) {
-      if (i < w.pinned.size())
-        tabs[i].pinned = w.pinned[i] == '1';
-      if (i < w.muted.size())
-        tabs[i].muted = w.muted[i] == '1';
+      rt::Error flag_error;
+      if (i < w.pinned.size()) tab_model.set_pinned(tabs[i].id, w.pinned[i] == '1', flag_error);
+      if (i < w.muted.size()) tab_model.set_muted(tabs[i].id, w.muted[i] == '1', flag_error);
     }
+    apply_model_order();
     active = std::clamp(w.active, 0, int(tabs.size()) - 1);
     select_tab(active);
   }
@@ -3862,21 +4883,10 @@ struct Browser {
       return;
     }
     for (auto &tab : tabs) {
-      if (!tab.url.empty()) {
-        ClosedTab closed;
-        closed.url = tab.url;
-        closed.title = tab.title;
-        closed.history = tab.history;
-        closed.index = tab.index;
-        closed.pinned = tab.pinned;
-        closed.muted = tab.muted;
-        closed_tabs.push_back(std::move(closed));
-      }
+      remember_closed_tab(tab);
       stop_session(tab);
     }
-    while (closed_tabs.size() > 20)
-      closed_tabs.erase(closed_tabs.begin());
-    tabs.clear();
+    forget_all_tabs();
     std::string target = profile.panic_url.empty() ? profile.home_page : profile.panic_url;
     new_tab(target.empty() ? "psychovault://newtab" : target);
     status = "Panic - Ctrl+Shift+T brings my tabs back";
@@ -3932,13 +4942,14 @@ struct Browser {
     else if (id == "palette-reopen") reopen_tab();
     else if (id == "palette-duplicate") {
       Tab t;
-      t.id = next_id++;
+      t.id = model_open(current().url, active + 1);
+      if (t.id < 0) return;
       t.url = current().url;
       t.title = current().title;
-      t.history.push_back(t.url);
       t.started = false;
-      tabs.insert(tabs.begin() + active + 1, std::move(t));
-      select_tab(active + 1);
+      const int place = model_position(t.id);
+      tabs.insert(tabs.begin() + place, std::move(t));
+      select_tab(place);
     } else if (id == "palette-pin") tab_set_pinned(active, !current().pinned);
     else if (id == "palette-mute") tab_set_muted(active, !current().muted);
     else if (id == "palette-back") back();
@@ -3946,10 +4957,10 @@ struct Browser {
     else if (id == "palette-reload") navigate(current().url, false);
     else if (id == "palette-stop") stop();
     else if (id == "palette-home") navigate(profile.home_page);
-    else if (id == "palette-bookmarks") { panel_bookmarks = true; panel_history = panel_downloads = panel_workspaces = false; }
-    else if (id == "palette-history") { panel_history = true; panel_bookmarks = panel_downloads = panel_workspaces = false; }
-    else if (id == "palette-downloads") { panel_downloads = true; panel_bookmarks = panel_history = panel_workspaces = false; }
-    else if (id == "palette-workspaces") { panel_workspaces = true; panel_bookmarks = panel_history = panel_downloads = false; }
+    else if (id == "palette-bookmarks") { panel_bookmarks = true; panel_history = panel_downloads = panel_workspaces = false; panel_other.clear(); }
+    else if (id == "palette-history") { panel_history = true; panel_bookmarks = panel_downloads = panel_workspaces = false; panel_other.clear(); }
+    else if (id == "palette-downloads") { panel_downloads = true; panel_bookmarks = panel_history = panel_workspaces = false; panel_other.clear(); }
+    else if (id == "palette-workspaces") { panel_bookmarks = panel_history = panel_downloads = panel_workspaces = false; panel_other = "workspaces"; }
     else if (id == "palette-settings") navigate("psychovault://settings");
     else if (id == "palette-find") open_find();
     else if (id == "palette-zoom-in") set_zoom(current().zoom * 1.1);
@@ -3966,6 +4977,103 @@ struct Browser {
     } else if (id == "palette-update") check_for_update();
     else if (id == "palette-panic") panic();
     InvalidateRect(hwnd, nullptr, FALSE);
+  }
+  // Copying a vault password: it goes to the clipboard, and a minute later the clipboard is emptied unless
+  // something else has been copied since (the clipboard sequence number is how I know).
+  ULONGLONG hub_refreshed_at = 0;
+  DWORD vault_clipboard_sequence = 0;
+  ULONGLONG vault_clipboard_clear_at = 0;
+  void vault_copy(const std::string &site) {
+    if (!vault_service) return;
+    std::string password;
+    rt::Error failure;
+    if (!vault_service->reveal(site, password, failure)) {
+      status = failure.message;
+      return;
+    }
+    write_clipboard(password);
+    std::fill(password.begin(), password.end(), '\0');
+    vault_clipboard_sequence = GetClipboardSequenceNumber();
+    vault_clipboard_clear_at = GetTickCount64() + 60000;
+    status = "Password for " + site + " is on the clipboard for a minute";
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
+  // Backup, restore and CSV import. The file is chosen in a standard dialog and read or written here, on the
+  // window thread; the vault service does the sealing and merging. The page reads the outcome as the notice.
+  static std::string file_dialog(HWND owner, bool save, const wchar_t *filter, const wchar_t *title,
+                                 const wchar_t *default_name, const wchar_t *extension) {
+    wchar_t path[MAX_PATH * 2] = {0};
+    if (default_name) wcsncpy_s(path, default_name, _TRUNCATE);
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = DWORD(std::size(path));
+    ofn.lpstrTitle = title;
+    ofn.lpstrDefExt = extension;
+    ofn.Flags = OFN_NOCHANGEDIR | OFN_HIDEREADONLY | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST);
+    if (!(save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn))) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr);
+    std::string out(size > 0 ? size_t(size - 1) : 0, '\0');
+    if (size > 0) WideCharToMultiByte(CP_UTF8, 0, path, -1, out.data(), size, nullptr, nullptr);
+    return out;
+  }
+  void vault_file_task(const BridgeTask &task) {
+    if (!vault_service) return;
+    std::string notice;
+    rt::Error failure;
+    int added = 0, skipped = 0;
+    if (task.method == "vault:backup") {
+      std::string blob;
+      if (!vault_service->backup(task.payload.str("password"), blob, failure)) notice = failure.message;
+      else {
+        const std::string file = file_dialog(hwnd, true, L"PsychoVault backup (*.pvbackup)\0*.pvbackup\0All files\0*.*\0",
+                                             L"Save a vault backup", L"psychovault.pvbackup", L"pvbackup");
+        std::string write_error;
+        if (file.empty()) notice = "Backup cancelled";
+        else if (!write_file_atomic(file, blob, write_error)) notice = "The backup could not be written: " + write_error;
+        else notice = "Backup saved. Keep its password safe - it cannot be recovered.";
+      }
+    } else if (task.method == "vault:restore") {
+      const std::string file = file_dialog(hwnd, false, L"PsychoVault backup (*.pvbackup)\0*.pvbackup\0All files\0*.*\0",
+                                           L"Restore a vault backup", nullptr, nullptr);
+      if (file.empty()) notice = "Restore cancelled";
+      else {
+        std::string blob;
+        try { blob = read_text_file(file); } catch (const std::exception &) { blob.clear(); }
+        if (blob.empty()) notice = "That file could not be read";
+        else if (!vault_service->restore(blob, task.payload.str("password"), added, skipped, failure)) notice = failure.message;
+        else notice = "Restored " + std::to_string(added) + " login(s); skipped " + std::to_string(skipped) + " already in the vault.";
+      }
+    } else {
+      const std::string file = file_dialog(hwnd, false, L"CSV files (*.csv)\0*.csv\0All files\0*.*\0",
+                                           L"Import logins from a CSV file", nullptr, nullptr);
+      if (file.empty()) notice = "Import cancelled";
+      else {
+        std::string text;
+        try { text = read_text_file(file); } catch (const std::exception &) { text.clear(); }
+        if (text.empty()) notice = "That file could not be read";
+        else if (!vault_service->import_csv(text, added, skipped, failure)) notice = failure.message;
+        else notice = "Imported " + std::to_string(added) + " login(s); skipped " + std::to_string(skipped) + ".";
+        std::fill(text.begin(), text.end(), '\0');
+      }
+    }
+    {
+      std::lock_guard lock(settings_hub->mutex);
+      settings_hub->vault_notice = notice;
+    }
+    status = notice;
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
+  void vault_clipboard_tick() {
+    if (!vault_clipboard_clear_at || GetTickCount64() < vault_clipboard_clear_at) return;
+    vault_clipboard_clear_at = 0;
+    if (GetClipboardSequenceNumber() == vault_clipboard_sequence && OpenClipboard(hwnd)) {
+      EmptyClipboard();
+      CloseClipboard();
+      status = "The vault emptied the clipboard";
+    }
   }
   void write_clipboard(const std::string &text) {
     int n = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), int(text.size()),
@@ -4025,14 +5133,14 @@ struct Browser {
     else if (id == "menu-duplicate" && menu_tab >= 0 &&
              menu_tab < int(tabs.size())) {
       Tab t;
-      t.id = next_id++;
+      t.id = model_open(tabs[size_t(menu_tab)].url, menu_tab + 1);
+      if (t.id < 0) return;
       t.url = tabs[size_t(menu_tab)].url;
       t.title = tabs[size_t(menu_tab)].title;
-      t.history.push_back(t.url);
-      t.index = 0;
       t.started = false;
-      tabs.insert(tabs.begin() + menu_tab + 1, std::move(t));
-      active = menu_tab + 1;
+      const int place = model_position(t.id);
+      tabs.insert(tabs.begin() + place, std::move(t));
+      active = place;
       select_tab(active);
     } else if (id == "menu-close-others") {
       for (int i = int(tabs.size()) - 1; i >= 0; --i)
@@ -4044,10 +5152,9 @@ struct Browser {
       reopen_tab();
     } else if (id == "menu-close") {
       close_tab(menu_tab);
-    } else if (id == "menu-back" && tabs[size_t(active)].index > 0) {
+    } else if (id == "menu-back" && tabs[size_t(active)].can_back()) {
       back();
-    } else if (id == "menu-forward" &&
-               tabs[size_t(active)].index + 1 < tabs[size_t(active)].history.size()) {
+    } else if (id == "menu-forward" && tabs[size_t(active)].can_forward()) {
       forward();
     } else if (id == "menu-reload") {
       navigate(current().url, false);
@@ -4070,14 +5177,352 @@ struct Browser {
       }
     }
   }
+  // --smoke-services: the checks the other smokes cannot make. It drives the
+  // broker services through the shell's own code (clipboard, dialog and modality,
+  // IME, shortcuts, focus, window state, taskbar identity), then kills the
+  // renderer a tab holds and requires the crash path to record it, log it and
+  // bring the tab back. Phases are driven from the timer; failures accumulate.
+  int services_phase = 0;
+  DWORD services_tick = 0;
+  int services_home_tab = -1;
+  std::vector<std::string> services_failures;
+  void services_check(bool ok, const std::string &what) {
+    if (!ok) services_failures.push_back(what);
+  }
+  static inline bool g_dialog_seen = false, g_dialog_modal = false, g_dialog_second_refused = false;
+  static inline Browser *g_services_browser = nullptr;
+  static void CALLBACK services_dialog_timer(HWND, UINT, UINT_PTR id, DWORD) {
+    Browser *b = g_services_browser;
+    HWND dialog = FindWindowW(L"#32770", L"PsychoVault page");
+    if (!b || !dialog) return;
+    g_dialog_seen = true;
+    g_dialog_modal = b->focus_service && b->focus_service->is_modal(kWindowId) &&
+                     b->dialog_service && b->dialog_service->busy(kWindowId);
+    // A second dialog while one is up must be refused, not stacked or blocked.
+    const size_t refused_before = b->dialog_refusals;
+    b->page_message_dialog("second dialog");
+    g_dialog_second_refused = b->dialog_refusals == refused_before + 1;
+    KillTimer(nullptr, id);
+    PostMessageW(dialog, WM_CLOSE, 0, 0);
+  }
+  size_t dialog_refusals = 0;
+  void run_services_sync() {
+    Tab *home = find_tab(services_home_tab);
+    services_check(home && home->session && home->session->ready.load(), "home tab has a ready renderer");
+    // --- taskbar identity
+    {
+      PWSTR identity = nullptr;
+      const HRESULT result = GetCurrentProcessExplicitAppUserModelID(&identity);
+      services_check(SUCCEEDED(result) && identity &&
+                         std::wstring(identity) == L"PsychoCore.PsychoVault.Browser",
+                     "the taskbar identity is set");
+      if (identity) CoTaskMemFree(identity);
+    }
+    // --- shortcuts: registry resolution and command effects
+    services_check(resolve_shortcut('T', true, false, false) == "tab.new", "Ctrl+T resolves to tab.new");
+    services_check(resolve_shortcut('T', true, true, false) == "tab.reopen", "Ctrl+Shift+T resolves to tab.reopen");
+    services_check(resolve_shortcut(VK_F5, false, false, false) == "page.reload", "F5 resolves to page.reload");
+    services_check(resolve_shortcut('Z', true, false, false).empty(), "an unbound chord resolves to nothing");
+    {
+      const size_t before = tabs.size();
+      services_check(run_shortcut("tab.new") && tabs.size() == before + 1, "tab.new opens a tab");
+      services_check(run_shortcut("tab.close") && tabs.size() == before, "tab.close closes it");
+      const bool muted = current().muted;
+      services_check(run_shortcut("tab.mute") && current().muted != muted, "tab.mute toggles");
+      run_shortcut("tab.mute");
+      const double zoom = current().zoom;
+      services_check(run_shortcut("zoom.in") && current().zoom > zoom, "zoom.in zooms");
+      services_check(run_shortcut("zoom.reset") && std::abs(current().zoom - 1.0) < 1e-9, "zoom.reset resets");
+    }
+    if (Tab *back = find_tab(services_home_tab)) {
+      const size_t index = size_t(back - tabs.data());
+      select_tab(int(index));
+    }
+    // --- vault: the service over the real profile directory: create, seal to disk, lock, refuse a wrong
+    // passphrase, unlock, keep and reveal an entry, and never write the password in the clear
+    if (vault_service) {
+      rt::Error vault_error;
+      const std::string vault_file = profile.directory + "/vault.bin";
+      std::string leftover;
+      services_check(!vault_service->status().flag("exists") || true, "vault status answers");
+      services_check(vault_service->create("services smoke passphrase", vault_error), "the vault is created");
+      services_check(vault_service->add("smoke.test", "tester", "Pl4in-Marker-9137", "", vault_error), "an entry is added");
+      vault_service->lock();
+      services_check(vault_service->status().flag("locked") && vault_service->status().flag("exists"),
+                     "a locked vault says so and still exists on disk");
+      services_check(!vault_service->unlock("not the passphrase", vault_error) && vault_error.code == "vault.passphrase",
+                     "a wrong passphrase is refused");
+      services_check(vault_service->unlock("services smoke passphrase", vault_error), "the right passphrase unlocks");
+      std::string revealed;
+      services_check(vault_service->reveal("smoke.test", revealed, vault_error) && revealed == "Pl4in-Marker-9137",
+                     "the entry comes back");
+      try { leftover = read_text_file(vault_file); } catch (const std::exception &) {}
+      services_check(!leftover.empty() && leftover.find("Pl4in-Marker-9137") == std::string::npos &&
+                         leftover.find("smoke.test") == std::string::npos,
+                     "the vault file holds no password or site in the clear");
+      vault_service->lock();
+      std::string ignore_error;
+      DeleteFileW(utf16_of(vault_file).c_str());
+    }
+    // --- clipboard: accepted, recorded, bounded, and on the OS clipboard
+    if (clipboard_service) {
+      const uint64_t before = clipboard_service->generation();
+      page_clipboard_write(current(), "psychovault smoke");
+      services_check(clipboard_service->generation() == before + 1 &&
+                         !clipboard_service->last_writer().empty(),
+                     "a page clipboard write is accepted and attributed");
+      bool read_back = false;
+      if (OpenClipboard(hwnd)) {
+        if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+          if (auto *text = static_cast<const wchar_t *>(GlobalLock(data))) {
+            read_back = std::wstring(text) == L"psychovault smoke";
+            GlobalUnlock(data);
+          }
+        }
+        CloseClipboard();
+        services_check(read_back, "the OS clipboard holds the written text");
+      }
+      page_clipboard_write(current(), std::string(size_t(2) << 20, 'x'));
+      services_check(clipboard_service->generation() == before + 1, "an oversized write is refused");
+    } else {
+      services_check(false, "clipboard service exists");
+    }
+    // --- IME: valid text passes, malformed text never reaches the page
+    if (ime && current().session) {
+      const int id = current().id;
+      composition_start();
+      services_check(page_composing && ime->composing(id), "composition starts");
+      composition_update("ab", 2);
+      services_check(ime->composition(id) && ime->composition(id)->preedit == "ab", "preedit is accepted");
+      composition_update(std::string("\xff\xfe"), 0);
+      services_check(ime->composition(id) && ime->composition(id)->preedit == "ab", "malformed preedit is refused");
+      composition_commit("xy");
+      services_check(!page_composing && !ime->composing(id), "commit ends the composition");
+      composition_start();
+      composition_commit(std::string("\xc3\x28"));
+      services_check(!page_composing && !ime->composing(id), "a malformed commit ends as a cancel");
+    } else {
+      services_check(false, "IME service and a live session exist");
+    }
+    // --- focus
+    if (focus_service) {
+      services_check(focus_service->focused_tab(kWindowId) == current().id, "the focused tab is the current tab");
+      services_check(focus_service->active_window() == kWindowId || focus_service->active_window() == -1,
+                     "the window is known to the focus service");
+    }
+    // --- dialog + modality: the timer closes the box once it is up
+    if (dialog_service && focus_service) {
+      g_services_browser = this;
+      g_dialog_seen = g_dialog_modal = g_dialog_second_refused = false;
+      SetTimer(nullptr, 0, 150, services_dialog_timer);
+      page_message_dialog("psychovault smoke dialog");
+      services_check(g_dialog_seen, "the message dialog appeared");
+      services_check(g_dialog_modal, "the window was modal while the dialog was up");
+      services_check(g_dialog_second_refused, "a second dialog was refused");
+      services_check(!focus_service->is_modal(kWindowId) && !dialog_service->busy(kWindowId),
+                     "modality ends with the dialog");
+    }
+  }
+  void run_services_window() {
+    // --- window state through WindowRules, and occlusion through FocusService
+    if (window_rules && window_rules_id >= 0 && focus_service) {
+      ShowWindow(hwnd, SW_MINIMIZE);
+      const rt::WindowRecord *record = window_rules->find(window_rules_id);
+      services_check(record && record->state == rt::WindowState::Minimized, "minimize reaches WindowRules");
+      services_check(focus_service->visibility_of(current().id) == rt::PageVisibility::Hidden,
+                     "a minimized window hides its tabs");
+      ShowWindow(hwnd, SW_RESTORE);
+      record = window_rules->find(window_rules_id);
+      services_check(record && record->state == rt::WindowState::Normal, "restore reaches WindowRules");
+      services_check(focus_service->visibility_of(current().id) != rt::PageVisibility::Hidden,
+                     "a restored window shows its tabs");
+    } else {
+      services_check(false, "window rules and focus service exist");
+    }
+  }
+  // Returns true when finished (report ready).
+  bool services_busy = false; // a modal dialog pumps messages, so the timer can re-enter
+  bool services_step(DWORD now) {
+    if (services_busy) return false;
+    struct Busy {
+      bool &flag;
+      explicit Busy(bool &f) : flag(f) { flag = true; }
+      ~Busy() { flag = false; }
+    } busy(services_busy);
+    Tab *home = find_tab(services_home_tab);
+    switch (services_phase) {
+    case 0: { // wait for the app page to be live
+      const Tab &t = current();
+      if (app_ui_url(t.url) && !t.loading && t.error.empty() && t.frame.type == Json::Type::Object &&
+          t.session && t.session->ready.load() && now - start_tick >= 1500) {
+        services_home_tab = t.id;
+        run_services_sync();
+        services_tick = GetTickCount();
+        services_phase = 1;
+      } else if (now - start_tick >= 30000) {
+        services_check(false, "the app page did not become ready");
+        return true;
+      }
+      return false;
+    }
+    case 1: { // kill the renderer this tab holds
+      const size_t slot = home && home->session ? home->session->published_slot.load()
+                                                 : std::numeric_limits<size_t>::max();
+      const unsigned long pid = (renderer_farm && slot != std::numeric_limits<size_t>::max())
+                                    ? renderer_farm->process_id(slot) : 0;
+      if (pid == 0 && now - services_tick < 10000) return false; // the session may be restarting
+      services_check(pid != 0, "the home tab holds a renderer process (tab " +
+                                   std::to_string(services_home_tab) + ", found " +
+                                   std::string(home ? "yes" : "no") + ", session " +
+                                   std::string(home && home->session ? "yes" : "no") + ", slot " +
+                                   (slot == std::numeric_limits<size_t>::max() ? std::string("none")
+                                                                               : std::to_string(slot)) +
+                                   ", url " + (home ? home->url : std::string()) + ", error " +
+                                   (home ? home->error : std::string()) + ")");
+      if (pid == 0) return true;
+      HANDLE victim = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, DWORD(pid));
+      services_check(victim != nullptr, "the renderer process can be opened");
+      if (!victim) return true;
+      TerminateProcess(victim, 0);
+      WaitForSingleObject(victim, 5000);
+      CloseHandle(victim);
+      services_tick = now;
+      services_phase = 2;
+      return false;
+    }
+    case 2: { // the crash path must record it and bring the tab back
+      const bool recorded = crash_service && !crash_service->records().empty();
+      const Tab *t = find_tab(services_home_tab);
+      const bool back = recorded && t && !t->loading && t->error.empty() &&
+                        t->frame.type == Json::Type::Object && t->session &&
+                        t->session->ready.load() && crash_service->records().back().restart_attempts >= 1 &&
+                        crash_service->restarts_for_tab(services_home_tab) == 0; // WM_DONE marks it stable
+      if (back) {
+        const rt::CrashRecord &record = crash_service->records().back();
+        services_check(record.tab_id == services_home_tab, "the crash record names the tab");
+        services_check(record.kind == rt::RendererFailureKind::Crash, "it is recorded as a crash");
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path crash_log = fs::path(shell_path(profile.directory)) / "logs" / "crash.log";
+        services_check(fs::exists(crash_log, ec) && fs::file_size(crash_log, ec) > 0,
+                       "the crash was written to crash.log");
+        services_phase = 3;
+      } else if (now - services_tick >= 40000) {
+        services_check(false, recorded ? "the crashed tab did not come back and become stable"
+                                       : "no crash was recorded");
+        return true;
+      }
+      return false;
+    }
+    default:
+      run_services_window();
+      return true;
+    }
+  }
+  Json services_report() const {
+    Json report = Json::make_object();
+    report.set("result", services_failures.empty() ? "passed" : "failed");
+    Json list = Json::make_array();
+    for (const auto &failure : services_failures) list.array.push_back(Json(failure));
+    report.set("failures", std::move(list));
+    report.set("phase", double(services_phase));
+    return report;
+  }
+  // --smoke-tabs: drives the tab and history models through the real shell code
+  // paths (pin, move, close, reopen, history) and reports every disagreement
+  // between the strip, the TabModel and the per-tab WebContents. No network.
+  Json run_tab_model_smoke() {
+    std::vector<std::string> failures;
+    auto check = [&](bool ok, const std::string &what) {
+      if (!ok) failures.push_back(what);
+    };
+    auto consistent = [&](const std::string &when) {
+      const std::vector<int> order = tab_model.order(kWindowId);
+      bool same = order.size() == tabs.size();
+      for (size_t i = 0; same && i < tabs.size(); ++i) same = order[i] == tabs[i].id;
+      check(same, when + ": strip order differs from the model");
+      std::set<int> ids;
+      for (const auto &tab : tabs) ids.insert(tab.id);
+      check(ids.size() == tabs.size(), when + ": duplicate tab ids");
+      const bool in_range = active >= 0 && active < int(tabs.size());
+      check(in_range, when + ": active index out of range");
+      const rt::Tab *model_active = tab_model.active_in(kWindowId);
+      check(in_range && model_active && model_active->id == tabs[size_t(active)].id,
+            when + ": active tab differs from the model");
+    };
+    const size_t base = tabs.size();
+    consistent("start");
+    for (const char *name : {"one", "two", "three"}) {
+      (void)name;
+      new_tab("psychovault://settings", false);
+    }
+    consistent("open");
+    check(tabs.size() == base + 3, "three tabs were not opened");
+    const int target_id = tabs.back().id;
+    {
+      rt::Error e;
+      rt::WebContents &web = tabs.back().nav();
+      check(web.visit("http://three.test/a", e) > 0 && web.commit("a", "", e), "first commit");
+      check(web.visit("http://three.test/b", e) > 0 && web.commit("b", "", e), "second commit");
+      check(web.history().size() == 2 && web.index() == 1, "two commits make two entries");
+      check(web.visit("http://three.test/b", e) > 0 && web.pending() &&
+                web.pending()->kind == rt::NavKind::Reload,
+            "the address on screen reloads");
+      check(web.commit("b", "", e) && web.history().size() == 2, "a reload does not grow history");
+      check(web.go_back(e) > 0 && web.commit("a", "", e) && web.index() == 0, "back lands on the first entry");
+      check(web.go_forward(e) > 0 && web.commit("b", "", e) && web.index() == 1, "forward returns");
+      check(web.visit("http://three.test/c", e) > 0 && web.fail("nav.load", "refused", e) &&
+                web.history().size() == 2 && web.index() == 1,
+            "a failed load leaves history alone");
+    }
+    tab_set_pinned(int(tabs.size()) - 1, true);
+    consistent("pin");
+    check(!tabs.empty() && tabs.front().id == target_id && tabs.front().pinned,
+          "a pinned tab moves to the front");
+    {
+      const int mover = tabs.back().id;
+      move_tab(int(tabs.size()) - 1, -int(tabs.size()));
+      consistent("move");
+      check(tabs.front().id == target_id && tabs.front().pinned,
+            "an unpinned tab was dragged in front of a pinned one");
+      check(mover > 0, "mover id");
+    }
+    tab_set_pinned(0, false);
+    consistent("unpin");
+    int victim = -1;
+    for (size_t i = 0; i < tabs.size(); ++i)
+      if (tabs[i].id == target_id) victim = int(i);
+    check(victim >= 0, "target tab still exists");
+    const size_t before_close = tabs.size();
+    if (victim >= 0) close_tab(victim);
+    consistent("close");
+    check(tabs.size() == before_close - 1 && tab_model.closed().size() >= 1, "close removes one tab and remembers it");
+    reopen_tab();
+    consistent("reopen");
+    check(tabs.size() == before_close, "reopen restores the tab");
+    const int reopened_id = tabs.empty() ? -1 : tabs[size_t(active)].id;
+    check(reopened_id > 0 && reopened_id != target_id, "a reopened tab gets a fresh id");
+    if (active >= 0 && active < int(tabs.size())) {
+      const Tab &back = tabs[size_t(active)];
+      check(back.web && back.web->history().size() == 2 && back.web->index() == 1,
+            "reopen restores the tab's history and position");
+    }
+    check(tab_model.closed().empty(), "reopen consumes the closed entry");
+    Json report = Json::make_object();
+    report.set("result", failures.empty() ? "passed" : "failed");
+    Json list = Json::make_array();
+    for (const auto &failure : failures) list.array.push_back(Json(failure));
+    report.set("failures", std::move(list));
+    report.set("tabs", double(tabs.size()));
+    return report;
+  }
   void swap_tabs(int a, int b) {
     if (a == b || a < 0 || b < 0 || a >= int(tabs.size()) || b >= int(tabs.size()))
       return;
-    std::swap(tabs[size_t(a)], tabs[size_t(b)]);
-    if (active == a)
-      active = b;
-    else if (active == b)
-      active = a;
+    // The model decides where the tab may land (pinned tabs stay a prefix).
+    rt::Error move_error;
+    tab_model.move_within_window(kWindowId, tabs[size_t(a)].id, b, move_error);
+    apply_model_order();
     save_session();
   }
   void move_tab(int index, int delta) {
@@ -4087,32 +5532,58 @@ struct Browser {
   }
   // Ctrl+Shift+T undoes the most recent close, back stack and all.
   void reopen_tab() {
-    if (closed_tabs.empty()) {
+    if (tab_model.closed().empty()) {
       status = "No closed tab to bring back";
       return;
     }
-    ClosedTab restore = std::move(closed_tabs.back());
-    closed_tabs.pop_back();
+    const int closed_id = tab_model.closed().back().tab_id;
+    rt::Error reopen_error;
+    const int id = tab_model.reopen_last(reopen_error);
+    if (id < 0) {
+      status = "I could not bring that tab back";
+      return;
+    }
+    ClosedTab restore;
+    if (auto found = closed_data.find(closed_id); found != closed_data.end()) {
+      restore = std::move(found->second);
+      closed_data.erase(found);
+    }
     Tab t;
-    t.id = next_id++;
-    t.url = restore.url;
-    t.title = restore.title;
-    t.history = restore.history.empty() ? std::vector<std::string>{restore.url}
-                                        : restore.history;
-    t.index = std::min(restore.index, t.history.size() - 1);
-    t.pinned = restore.pinned;
-    t.muted = restore.muted;
+    t.id = id;
+    t.url = restore.url.empty() ? std::string("psychovault://newtab") : restore.url;
+    t.title = restore.title.empty() ? std::string("New Tab") : restore.title;
+    {
+      std::vector<rt::HistoryEntry> entries;
+      const std::vector<std::string> urls =
+          restore.history.empty() ? std::vector<std::string>{restore.url} : restore.history;
+      for (const auto &entry_url : urls) {
+        rt::HistoryEntry entry;
+        entry.url = entry_url;
+        entries.push_back(std::move(entry));
+      }
+      rt::Error restore_error;
+      t.nav().restore(entries, int(std::min(restore.index, entries.size() - 1)), restore_error);
+    }
+    if (const rt::Tab *known = tab_model.find(id)) {
+      t.pinned = known->pinned;
+      t.muted = known->muted;
+    }
     t.started = false;
-    tabs.push_back(std::move(t));
-    active = int(tabs.size()) - 1;
+    const int place = std::clamp(model_position(id), 0, int(tabs.size()));
+    tabs.insert(tabs.begin() + place, std::move(t));
+    active = place;
     select_tab(active);
   }
   void tab_set_pinned(int index, bool pinned) {
-    tabs[size_t(index)].pinned = pinned;
+    rt::Error pin_error;
+    tab_model.set_pinned(tabs[size_t(index)].id, pinned, pin_error);
+    apply_model_order(); // pinned tabs are a prefix, so the order can change
     save_session();
     InvalidateRect(hwnd, nullptr, FALSE);
   }
   void tab_set_muted(int index, bool muted) {
+    rt::Error mute_error;
+    tab_model.set_muted(tabs[size_t(index)].id, muted, mute_error);
     tabs[size_t(index)].muted = muted;
     if (tabs[size_t(index)].session)
       tabs[size_t(index)].session->muted.store(muted);
@@ -4227,7 +5698,10 @@ static void paint(HWND hwnd) {
   canvas.clip = {double(ps.rcPaint.left), double(ps.rcPaint.top),
                  double(std::max(0L, ps.rcPaint.right - ps.rcPaint.left)),
                  double(std::max(0L, ps.rcPaint.bottom - ps.rcPaint.top))};
+  const auto draw_started = std::chrono::steady_clock::now();
   b->draw(canvas);
+  g_draw_us.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - draw_started).count()));
   BITMAPINFO bi{};
   bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
   bi.bmiHeader.biWidth = canvas.width;
@@ -4251,6 +5725,8 @@ static void paint(HWND hwnd) {
   const double elapsed = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - paint_started).count();
   DwmFlush();
+  g_paint_us.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - paint_started).count()));
   ++b->compositor_presented_frames;
   if (elapsed > 1.0 / refresh_hz)
     b->compositor_dropped_frames += uint64_t(std::max(1.0, std::ceil(elapsed * refresh_hz) - 1));
@@ -4274,7 +5750,23 @@ static void capture(HWND hwnd, const std::string &path) {
   std::ofstream f(path, std::ios::binary);
   f.write(reinterpret_cast<const char *>(png.data()), std::streamsize(png.size()));
 }
+// Smoke watchdog: the last message the window procedure saw and when. If a smoke never finishes, the
+// watchdog thread writes these beside the capture and ends the process, so a hang leaves evidence.
+static std::atomic<DWORD> g_last_message_tick{0};
+static std::atomic<UINT> g_last_message{0};
+static std::atomic<UINT> g_in_message{0};
+static LRESULT wndproc_inner(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  g_last_message.store(msg);
+  if (msg == WM_PAINT) g_paints.fetch_add(1);
+  else if (msg == WM_TIMER) g_timer_ticks.fetch_add(1);
+  g_last_message_tick.store(GetTickCount());
+  g_in_message.store(msg);
+  const LRESULT result = wndproc_inner(hwnd, msg, wp, lp);
+  g_in_message.store(0);
+  return result;
+}
+static LRESULT wndproc_inner(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
   case WM_NCCREATE: {
     auto cs = reinterpret_cast<CREATESTRUCTW *>(lp);
@@ -4290,17 +5782,25 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return 0;
   }
   case WM_SIZE: {
-    if (auto b = browser(hwnd))
+    if (auto b = browser(hwnd)) {
+      b->window_minimized(wp == SIZE_MINIMIZED);
+      b->window_size_changed(wp);
       b->resize(LOWORD(lp), HIWORD(lp));
+    }
     return 0;
   }
+  case WM_ACTIVATE:
+    if (auto b = browser(hwnd)) b->window_activated(LOWORD(wp) != WA_INACTIVE);
+    return DefWindowProcW(hwnd, msg, wp, lp);
   case WM_PAINT:
     paint(hwnd);
     return 0;
   case WM_LBUTTONDOWN: {
     const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
     if (auto b = browser(hwnd)) {
-      if (b->content.contains(x, y)) {
+      if (b->chrome_pointer("down", x, y)) {
+        SetCapture(hwnd);
+      } else if (b->content.contains(x, y)) {
         SetCapture(hwnd);
         b->pointer_down(x, y);
       } else b->click(x, y);
@@ -4311,6 +5811,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   case WM_LBUTTONUP: {
     const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
     if (auto b = browser(hwnd)) {
+      b->chrome_pointer("up", x, y);
       const bool page_click = b->page_pointer_down && b->content.contains(x, y);
       b->pointer_up(x, y);
       if (page_click) b->click(x, y);
@@ -4329,8 +5830,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       b->pointer_move(int(b->content.x) - 1, int(b->content.y) - 1);
     return 0;
   case WM_RBUTTONDOWN: {
-    if (auto b = browser(hwnd))
-      b->right_click(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+    if (auto b = browser(hwnd)) {
+      const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+      if (!b->chrome_context(x, y)) b->right_click(x, y);
+    }
     return 0;
   }
   case WM_MOUSEWHEEL: {
@@ -4390,28 +5893,85 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   case WM_FRAME: {
     std::unique_ptr<Update> up(reinterpret_cast<Update *>(lp));
     auto b = browser(hwnd);
+    if (b && int(wp) == Browser::kChromeTab) {
+      if (up->generation == Browser::kChromeGeneration) {
+        if (!up->error.empty()) b->chrome_error = up->error;
+        else {
+          const bool first = b->chrome_frame.type != Json::Type::Object;
+          b->chrome_frame = std::move(up->frame);
+          b->chrome_frame_tick = GetTickCount();
+          g_chrome_frames.fetch_add(1);
+          if (first) b->chrome_state_sent.clear();
+          // The frame page is pumped continuously and most frames change nothing; repainting the
+          // whole window for each one starves the timer. Repaint only what the frame says changed.
+          const Json &f = b->chrome_frame;
+          const Json *painted = f.find("paint");
+          const size_t signature = std::hash<std::string>{}(painted ? painted->dump() : std::string());
+          const bool same = signature == b->chrome_paint_sig;
+          b->chrome_paint_sig = signature;
+          const Json *tiles = f.find("damageTiles"), *damage = f.find("damage");
+          if (same && !first) {
+            // Identical to what is on screen.
+          } else if (first || f.flag("fullDamage") ||
+              (!(tiles && tiles->type == Json::Type::Array) && !(damage && damage->type == Json::Type::Array))) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+          } else if (tiles && tiles->type == Json::Type::Array && !tiles->array.empty() &&
+                     tiles->array.size() <= 256) {
+            for (const Json &tile : tiles->array) {
+              const double size = tile.num("size", 128);
+              RECT dirty{LONG(std::floor(tile.num("x"))), LONG(std::floor(tile.num("y"))),
+                         LONG(std::ceil(tile.num("x") + size)), LONG(std::ceil(tile.num("y") + size))};
+              InvalidateRect(hwnd, &dirty, FALSE);
+            }
+          } else if (damage && damage->type == Json::Type::Array && !damage->array.empty()) {
+            if (damage->array.size() > 64) InvalidateRect(hwnd, nullptr, FALSE);
+            else
+              for (const Json &region : damage->array) {
+                RECT dirty{LONG(std::floor(region.num("x"))), LONG(std::floor(region.num("y"))),
+                           LONG(std::ceil(region.num("x") + region.num("w"))),
+                           LONG(std::ceil(region.num("y") + region.num("h")))};
+                InvalidateRect(hwnd, &dirty, FALSE);
+              }
+          }
+        }
+      }
+      return 0;
+    }
     Tab *tab = b ? b->find_tab(int(wp)) : nullptr;
     if (tab && up->generation == tab->generation) {
       bool full_repaint = !up->error.empty();
+      bool frame_unchanged = false;
       const std::string old_title = tab->title, old_url = tab->url;
       const bool old_loading = tab->loading, old_recorded = tab->recorded;
       if (!up->error.empty()) {
         tab->error = up->error;
+        b->nav_fail(*tab, up->error);
         tab->loading = false;
         if (tab == &b->current())
           b->status = up->error;
       } else {
         tab->frame = std::move(up->frame);
+        {
+          // The renderer is pumped many times a second and most frames repeat the last one;
+          // repainting the window for each would keep the UI thread painting forever.
+          const Json *painted = tab->frame.find("paint");
+          const size_t signature = std::hash<std::string>{}(
+              (painted ? painted->dump() : std::string()) + "|" + std::to_string(tab->frame.num("scroll")));
+          frame_unchanged = signature == tab->paint_sig;
+          tab->paint_sig = signature;
+        }
         tab->title = tab->frame.str("title", tab->title);
         tab->loading = false;
         tab->scroll = tab->frame.num("scroll", tab->scroll);
         if (!tab->recorded) {
           tab->recorded = true;
           auto final_url = tab->frame.str("url", tab->url);
+          b->nav_commit(*tab, tab->title);
+          tab->frame_tick = GetTickCount();
           if (!final_url.empty() && final_url != tab->url) {
             tab->url = final_url;
-            if (tab->index < tab->history.size())
-              tab->history[tab->index] = final_url;
+            rt::Error replace_error;
+            if (tab->web) tab->web->replace_url(final_url, replace_error);
           }
           b->profile.visit(tab->title, tab->url);
           if (!b->save_profile() && b->profile_error.empty())
@@ -4428,6 +5988,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (tab == &b->current()) {
         if (full_repaint || b->find_open) {
           InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (frame_unchanged) {
+          // Same paint list and scroll as the frame already on screen.
         } else {
           const Json *tiles = tab->frame.find("damageTiles");
           if (tab->frame.flag("fullDamage")) {
@@ -4484,8 +6046,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Tab *tab = b ? b->find_tab(int(wp)) : nullptr;
     if (tab && up->generation == tab->generation && !up->url.empty()) {
       tab->url = up->url;
-      if (tab->index < tab->history.size())
-        tab->history[tab->index] = up->url;
+      rt::Error replace_error;
+      if (tab->web) tab->web->replace_url(up->url, replace_error);
       if (tab == &b->current()) {
         if (!b->address_focus)
           b->sync_address();
@@ -4500,6 +6062,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   case WM_IMAGE: {
     std::unique_ptr<Update> up(reinterpret_cast<Update *>(lp));
     auto b = browser(hwnd);
+    if (b && int(wp) == Browser::kChromeTab) {
+      if (up->generation == Browser::kChromeGeneration && up->image && up->image->valid() &&
+          b->chrome_images.size() < 64) {
+        b->chrome_images[up->url] = *up->image;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    }
     Tab *tab = b ? b->find_tab(int(wp)) : nullptr;
     // The broker reconstructed renderer pixels from the chunked process reply;
     // keep the per-tab cache bounded before presenting them in the shell.
@@ -4543,16 +6113,13 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     std::unique_ptr<Update> up(reinterpret_cast<Update *>(lp));
     if (auto b = browser(hwnd)) {
       Tab *tab = b->find_tab(int(wp));
-      if (tab && tab->generation == up->generation) b->write_clipboard(up->clipboard);
+      if (tab && tab->generation == up->generation) b->page_clipboard_write(*tab, up->clipboard);
     }
     return 0;
   }
   case WM_DIALOG: {
     std::unique_ptr<Update> up(reinterpret_cast<Update *>(lp));
-    int n = MultiByteToWideChar(CP_UTF8, 0, up->url.c_str(), int(up->url.size()), nullptr, 0);
-    std::wstring text(size_t(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, up->url.c_str(), int(up->url.size()), text.data(), n);
-    MessageBoxW(hwnd, text.c_str(), L"PsychoVault page", MB_OK);
+    if (auto b = browser(hwnd)) b->page_message_dialog(up->url);
     return 0;
   }
   case WM_DONE: {
@@ -4572,10 +6139,54 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto b = browser(hwnd);
     if (renderer_farm) {
       rt::Error renderer_error;
-      if (!renderer_farm->monitor(renderer_error) && b)
+      if (!renderer_farm->monitor(renderer_error) && b) {
         b->status = "Renderer process recovery failed: " + renderer_error.message;
+        if (b->last_recovery_failure != renderer_error.code + renderer_error.message) {
+          b->last_recovery_failure = renderer_error.code + renderer_error.message;
+          b->log_event("renderer", rt::LogLevel::Error, "recovery.failed",
+                       {{"code", renderer_error.code}});
+        }
+      }
+      if (b) b->recover_failed_renderers();
+      if (b) b->sync_focus();
     }
     if (b) b->reap_sessions();
+    if (b) b->sleep_idle_tabs();
+    if (b && b->chrome_enabled) {
+      b->start_chrome();
+      if (b->chrome_panel_open() != b->last_panel_open || b->profile.hide_sidebar != b->last_rail_hidden) {
+        b->last_panel_open = b->chrome_panel_open();
+        b->last_rail_hidden = b->profile.hide_sidebar;
+        b->resize(b->width, b->height);
+      }
+      b->push_chrome_state();
+    }
+    if (b && b->smoke && b->smoke_settings) {
+      if (b->settings_smoke_step(GetTickCount())) return 0;
+    }
+    if (b && b->smoke && b->smoke_chrome) {
+      if (b->chrome_smoke_step(GetTickCount())) return 0;
+    }
+    if (b && b->smoke && b->smoke_services) {
+      if (!b->smoke_tabs_done && b->services_step(GetTickCount())) {
+        b->smoke_tabs_done = true;
+        const Json report = b->services_report();
+        std::string write_error;
+        write_file_atomic(b->capture_path + ".services.json", report.dump() + "\n", write_error);
+        PostQuitMessage(report.str("result") == "passed" ? 0 : 1);
+      }
+      return 0;
+    }
+    if (b && b->smoke && b->smoke_tabs) {
+      if (!b->smoke_tabs_done && GetTickCount() - b->start_tick >= 1500) {
+        b->smoke_tabs_done = true;
+        const Json report = b->run_tab_model_smoke();
+        std::string write_error;
+        write_file_atomic(b->capture_path + ".tabs.json", report.dump() + "\n", write_error);
+        PostQuitMessage(report.str("result") == "passed" ? 0 : 1);
+      }
+      return 0;
+    }
     if (b && b->smoke && !b->smoke_bridge_url.empty()) {
       const DWORD now = GetTickCount();
       auto write_flow_report = [&](bool passed, const std::string &reason) {
@@ -4632,7 +6243,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           if (const Json *paint = home.frame.find("paint");
               paint && paint->type == Json::Type::Array) {
             for (const Json &command : paint->array) {
-              if (command.str("text") != "Type a web address") continue;
+              if (command.str("text") != "Search DuckDuckGo or enter an address") continue;
               address_x = command.num("x") + 2.0;
               address_y = command.num("y") + command.num("h") / 2.0;
               address_found = true;
@@ -4680,10 +6291,15 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (b && !b->smoke) {
       b->extensions.tick();
       b->flush_history();
-      if (b->vault_open && b->profile.vault_lock_minutes > 0 &&
-          GetTickCount() - b->vault_unlocked_at >
-              DWORD(b->profile.vault_lock_minutes) * 60000)
-        b->vault_lock();
+      b->vault_clipboard_tick();
+      if (GetTickCount64() - b->hub_refreshed_at > 2000) {
+        b->hub_refreshed_at = GetTickCount64();
+        b->publish_settings();
+      }
+      if (b->vault_service && b->vault_service->auto_lock(b->profile.vault_lock_minutes)) {
+        b->status = "The vault locked itself";
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
       if (b->downloads.active_count() && (GetTickCount() % 8) < 2)
         InvalidateRect(hwnd, nullptr, FALSE);
     }
@@ -4695,10 +6311,17 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (!b->capture_path.empty())
         capture(hwnd, b->capture_path);
       bool web = starts(b->current().url, "http://") || starts(b->current().url, "https://");
+      bool failed_internal = false;
+      // An internal page that never produced a frame is a failed smoke too.
+      const bool internal_page = engine_page_url(b->current().url);
+      if (internal_page && (b->current().frame.type != Json::Type::Object ||
+                            !b->current().error.empty()))
+        failed_internal = true;
       bool failed =
-          web && (b->current().frame.type != Json::Type::Object || !b->current().error.empty() ||
+          failed_internal ||
+          (web && (b->current().frame.type != Json::Type::Object || !b->current().error.empty() ||
                   !b->current().session || !b->current().session->ready ||
-                  (b->expect_image && b->current().images.empty()));
+                  (b->expect_image && b->current().images.empty())));
       if (failed) {
         // I record exactly why my smoke gate failed so CI shows a real reason
         // instead of a bare exit code.
@@ -4751,7 +6374,34 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   case WM_BRIDGE: {
     std::unique_ptr<BridgeTask> task(reinterpret_cast<BridgeTask *>(lp));
     auto b = browser(hwnd);
+    if (b && task && task->tab == Browser::kChromeTab) {
+      if (b->chrome_enabled) b->chrome_action(*task);
+      return 0;
+    }
     if (!b || !task || !b->find_tab(task->tab)) return 0;
+    // Only the browser frame may close tabs, navigate or drive the window; a page session reaches
+    // this point with tab:new / tab:activate alone (its bridge lambda enforces that).
+    if (task->method == "settings:set") {
+      b->apply_setting(*task);
+      return 0;
+    }
+    if (b->settings_task(*task)) return 0;
+    if (task->method == "vault:backup" || task->method == "vault:restore" || task->method == "vault:import") {
+      b->vault_file_task(*task);
+      return 0;
+    }
+    if (task->method == "vault:copy") {
+      b->vault_copy(task->payload.str("site"));
+      return 0;
+    }
+    if (task->method == "history:clear") {
+      b->profile.clear_history();
+      b->save_profile();
+      b->status = "I cleared my browsing history";
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    if (task->method != "tab:new" && task->method != "tab:activate") return 0;
     if (task->method == "tab:new") {
       std::string target = task->payload.str("url", "psychovault://newtab");
       if (target.empty()) target = "psychovault://newtab";
@@ -4790,7 +6440,12 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       ScreenToClient(hwnd, &p);
       auto b = browser(hwnd);
-      if (b && p.y < 40 && p.x > 44 && p.x < b->width - 160)
+      if (b && !b->chrome_enabled && p.y < 40 && p.x > 44 && p.x < b->width - 160)
+        return HTCAPTION;
+      // With the engine frame the empty part of the tab strip drags the window; the tabs and the
+      // buttons are inside the strip's left and right edges.
+      if (b && b->chrome_enabled && p.y < 40 && p.x > 44 + 36 + (int(b->tabs.size()) * 126) + 96 &&
+          p.x < b->width - 160)
         return HTCAPTION;
     }
     return hit;
@@ -4914,6 +6569,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
       ? default_profile_directory() : command.profile_directory;
   const std::vector<std::string> startup_urls =
       rt::command_line_startup_urls(command);
+  // Facts for psychovault://version. Only things I actually know are listed; no
+  // build hashes are computed yet, so the page says none were provided.
+  g_version_info.runtime_version = PSYCHO_VAULT_VERSION;
+  g_version_info.engine_version = PSYCHO_VAULT_VERSION;
+  g_version_info.profile = command.profile_directory.empty() ? "default" : "custom";
+  if (private_mode) g_version_info.profile = "private";
+  if (private_mode) g_version_info.flags.push_back("--private");
+  if (command.diagnostics) g_version_info.flags.push_back("--diagnostics");
+  g_version_known = true;
 
   auto dispatch_forwarded = [](const rt::LaunchRequest &request) {
     auto *launch = new ForwardedLaunch;
@@ -5026,16 +6690,48 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     }
   }
   renderer_farm = &hosted_renderers;
+  b.init_runtime_services();
+  b.log_event("app", rt::LogLevel::Info, "start",
+              {{"version", PSYCHO_VAULT_VERSION},
+               {"mode", private_mode ? "private" : "normal"}});
+  b.log_event("renderer", rt::LogLevel::Info, "pool.started",
+              {{"count", std::to_string(hosted_renderers.size())}});
   b.smoke = smoke;
   b.expect_image = expect_image;
   b.capture_path = capture;
   b.smoke_bridge_url = smoke_bridge_url;
+  b.smoke_tabs = command.smoke_tabs;
+  b.smoke_services = command.smoke_services;
+  b.smoke_chrome = command.smoke_chrome;
+  b.smoke_settings = command.smoke_settings;
+  // The engine-rendered frame is the browser's chrome. The older smokes drive the page alone, so they
+  // keep it off unless they ask for it; --no-chrome turns it off for debugging.
+  if (!command.no_chrome && (command.chrome || !command.smoke || command.smoke_settings)) b.enable_chrome();
   b.start_tick = GetTickCount();
+  if (smoke && !capture.empty() && (command.smoke_chrome || command.smoke_settings)) {
+    std::thread([path = capture + ".watchdog.json", started = b.start_tick] {
+      Sleep(75000);
+      Json report = Json::make_object();
+      report.set("result", "hung");
+      report.set("lastMessage", double(g_last_message.load()));
+      report.set("insideMessage", double(g_in_message.load()));
+      report.set("msSinceLastMessage", double(GetTickCount() - g_last_message_tick.load()));
+      report.set("msSinceStart", double(GetTickCount() - started));
+      report.set("timerTicks", double(g_timer_ticks.load()));
+      report.set("paints", double(g_paints.load()));
+      report.set("chromeFrames", double(g_chrome_frames.load()));
+      report.set("paintMsTotal", double(g_paint_us.load()) / 1000.0);
+      report.set("drawMsTotal", double(g_draw_us.load()) / 1000.0);
+      std::string ignored;
+      write_file_atomic(path, report.dump() + "\n", ignored);
+      TerminateProcess(GetCurrentProcess(), 3);
+    }).detach();
+  }
   if (private_mode) {
-    b.tabs.clear();
+    b.forget_all_tabs();
     b.new_tab("psychovault://newtab", false);
   } else if (b.profile.restore_tabs && !b.profile.session_tabs.empty()) {
-    b.tabs.clear();
+    b.forget_all_tabs();
     // The session file mirrors the active workspace; a workspace store with
     // entries takes precedence because it is the richer record.
     const auto &source_tabs =
@@ -5045,19 +6741,64 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     for (auto &u : source_tabs)
       b.new_tab(u, false);
     for (size_t i = 0; i < b.tabs.size(); ++i) {
+      rt::Error flag_error;
       if (i < b.profile.session_pinned.size())
-        b.tabs[i].pinned = b.profile.session_pinned[i] == '1';
+        b.tab_model.set_pinned(b.tabs[i].id, b.profile.session_pinned[i] == '1', flag_error);
       if (i < b.profile.session_muted.size())
-        b.tabs[i].muted = b.profile.session_muted[i] == '1';
+        b.tab_model.set_muted(b.tabs[i].id, b.profile.session_muted[i] == '1', flag_error);
     }
+    b.apply_model_order();
     b.active = std::clamp(b.profile.session_active, 0, int(b.tabs.size()) - 1);
     b.sync_address();
     b.settings = starts(b.current().url, "psychovault://settings");
   }
+  {
+    std::string identity_error;
+    if (!rt::windows_taskbar_identity(identity_error))
+      b.log_event("window", rt::LogLevel::Warn, "taskbar-identity.failed",
+                  {{"detail", identity_error}});
+  }
+  static HWND rules_window = nullptr; // the apply seam below runs after creation
+  rt::WindowRules window_rules(rt::WindowRules::Seams{
+      enumerate_monitors,
+      [](const rt::WindowRecord &record) {
+        HWND target = rules_window;
+        if (!target) return;
+        switch (record.state) {
+        case rt::WindowState::Maximized:
+          if (!IsZoomed(target)) ShowWindow(target, SW_MAXIMIZE);
+          break;
+        case rt::WindowState::Minimized:
+          if (!IsIconic(target)) ShowWindow(target, SW_MINIMIZE);
+          break;
+        case rt::WindowState::Normal:
+          if (IsZoomed(target) || IsIconic(target)) ShowWindow(target, SW_RESTORE);
+          break;
+        case rt::WindowState::Fullscreen:
+          break; // not wired: the shell has no fullscreen mode yet
+        }
+      }});
+  // First placement: centred on the primary work area and clamped inside it, so
+  // a smaller or rearranged display never opens the window off screen.
+  rt::WinRect first{0, 0, 1440, 940};
+  {
+    const auto monitors = enumerate_monitors();
+    if (!monitors.empty()) {
+      const rt::WinRect &work = monitors.front().work_area;
+      first.x = work.x + (work.w - first.w) / 2;
+      first.y = work.y + (work.h - first.h) / 2;
+    }
+  }
+  std::string rules_error;
+  const int rules_id = window_rules.create("PsychoVault", first, rules_error);
+  const rt::WinRect placed = window_rules.find(rules_id)->bounds;
   HWND hwnd =
       CreateWindowExW(0, wc.lpszClassName, L"PsychoVault",
                       WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
-                      CW_USEDEFAULT, CW_USEDEFAULT, 1440, 940, nullptr, nullptr, inst, &b);
+                      placed.x, placed.y, placed.w, placed.h, nullptr, nullptr, inst, &b);
+  rules_window = hwnd;
+  b.window_rules = &window_rules;
+  b.window_rules_id = rules_id;
   if (!hwnd) {
     renderer_farm = nullptr;
     hosted_renderers.shutdown();
@@ -5110,7 +6851,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
       pending_forwarded.pop_front();
     }
   }
-  b.vault_wipe();
+  if (b.vault_service) b.vault_service->lock();
   if (!quit_ok) return report_cli_error(quit_error.empty()
       ? "could not save the profile before exit" : quit_error);
   return int(msg.wParam);

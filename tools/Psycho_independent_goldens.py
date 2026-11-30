@@ -51,11 +51,22 @@ CASES = {
     "events_idle": {"fixture": "events", "steps": ["S066", "S067"], "actions": ["render"], "rects": [(0, 0, 40, 30, RED), (0, 30, 40, 30, BLUE)], "idle": True},
     "control_initial": {"fixture": "control", "steps": ["S061"], "rects": [(0, 0, 40, 30, RED)]},
     "control_checked": {"fixture": "control", "steps": ["S060", "S061"], "actions": ["click:10,10"], "title": "checked", "rects": [(0, 0, 40, 30, GREEN)]},
-    "edit_initial": {"fixture": "edit", "steps": ["S062"], "rects": [(0, 0, 1, 1, GRAY), (0, 1, 40, 30, RED)]},
-    "edit_input": {"fixture": "edit", "steps": ["S060", "S062"], "actions": ["click:0,0", "text:x"], "title": "x", "rects": [(0, 0, 1, 1, GRAY), (0, 1, 40, 30, GREEN)]},
+    # The 1x1 input declares `border:0`, so it has no outline; an earlier expectation here encoded the
+    # engine drawing one anyway (fixed 2026-11-27 when controls began honouring a declared zero border).
+    "edit_initial": {"fixture": "edit", "steps": ["S062"], "rects": [(0, 1, 40, 30, RED)]},
+    "edit_input": {"fixture": "edit", "steps": ["S060", "S062"], "actions": ["click:0,0", "text:x"], "title": "x", "rects": [(0, 1, 40, 30, GREEN)]},
     "image": {"steps": ["S063"], "image": True, "rects": [(0, 0, 40, 20, YELLOW), (10, 0, 10, 10, CYAN), (20, 0, 10, 10, ORANGE), (10, 10, 10, 10, ORANGE), (20, 10, 10, 10, CYAN)]},
     "motion_reduced": {"fixture": "motion", "steps": ["S065"], "reduced": True, "rects": [(0, 0, 40, 30, GREEN)]},
     "canvas": {"steps": ["S068"], "rects": [(0, 0, 80, 60, RED), (10, 10, 30, 20, GREEN), (40, 30, 20, 20, BLUE)], "canvas": True},
+    # Worked out from CSS 2.1 8.3.1: the empty block's 15px margins collapse through it and with the
+    # 20px first-child margin of #p, leaving 20px between #a and #c; #b's 5px collapses with #p's 0.
+    "collapse": {"steps": ["S054"], "rects": [(0, 0, 40, 10, RED), (0, 30, 40, 10, GREEN), (0, 45, 40, 10, BLUE)]},
+    # Three items in a two-column, 40px-track grid with 20px implicit rows and a 10px gap.
+    "gridauto": {"steps": ["S056"], "rects": [(0, 0, 40, 20, RED), (50, 0, 40, 20, GREEN), (0, 30, 40, 20, BLUE)]},
+    # 1/-1 spans all three 30px columns; 2/3 is the middle column of the next row.
+    "gridlines": {"steps": ["S056"], "rects": [(0, 0, 90, 10, YELLOW), (30, 10, 30, 10, RED)]},
+    # A 40px inline-block centred in the 160px viewport starts at x = 60.
+    "aligncenter": {"steps": ["S054"], "rects": [(60, 0, 40, 10, BLUE)]},
     "font_1x": {"fixture": "font", "steps": ["S069"], "rects": [(0, 0, 80, 30, RED)], "font": True},
     "font_2x": {"fixture": "font", "steps": ["S064", "S069"], "dpr": 2, "rects": [(0, 0, 80, 30, RED)], "font": True},
 }

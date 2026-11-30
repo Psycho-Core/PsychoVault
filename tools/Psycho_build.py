@@ -16,13 +16,13 @@ ENGINE=["engine/Psycho_base.cpp","engine/Psycho_dom.cpp","engine/Psycho_css.cpp"
         "engine/Psycho_layout.cpp","engine/Psycho_page.cpp","engine/Psycho_regex.cpp","engine/Psycho_cookies.cpp",
         "engine/Psycho_storage.cpp","engine/Psycho_jpeg.cpp","engine/Psycho_svg.cpp","engine/Psycho_canvas.cpp",
         "engine/Psycho_media.cpp","engine/Psycho_mse.cpp","engine/Psycho_page_media.cpp",
-        "engine/Psycho_security.cpp"]
+        "engine/Psycho_security.cpp","engine/Psycho_encoding.cpp"]
 PLATFORM=["platform/Psycho_host.cpp","platform/Psycho_network.cpp","platform/Psycho_profile.cpp",
           "platform/Psycho_proxy.cpp","platform/Psycho_extension.cpp","platform/Psycho_download.cpp",
-          "platform/Psycho_transport.cpp","platform/Psycho_tls.cpp","platform/Psycho_vault.cpp",
+          "platform/Psycho_transport.cpp","platform/Psycho_dns.cpp","platform/Psycho_tls.cpp","platform/Psycho_vault.cpp",
           "platform/Psycho_spell.cpp","platform/Psycho_sandbox.cpp"]
 # P1 of my master plan: my runtime (broker + typed IPC bus + broker-side tests).
-RUNTIME=["runtime/app/Psycho_instance.cpp","runtime/app/Psycho_instance_win32.cpp","runtime/ipc/Psycho_bus.cpp","runtime/broker/Psycho_broker.cpp","runtime/broker/Psycho_renderer_harness.cpp","runtime/broker/Psycho_renderer_process.cpp","runtime/broker/Psycho_renderer_farm.cpp","runtime/process/Psycho_process.cpp","runtime/process/Psycho_process_win32.cpp","runtime/process/Psycho_process_transport.cpp","runtime/renderer/Psycho_renderer_worker.cpp","runtime/renderer/Psycho_renderer_main.cpp","runtime/window/Psycho_window.cpp","runtime/window/Psycho_window_win32.cpp","runtime/surface/Psycho_surface.cpp","runtime/surface/Psycho_surface_win32.cpp","runtime/tabs/Psycho_tabs.cpp","runtime/content/Psycho_content.cpp","runtime/internal/Psycho_internal.cpp","runtime/bridge/Psycho_bridge.cpp","runtime/apphost/Psycho_apphost.cpp","runtime/services/Psycho_services.cpp","runtime/keys/Psycho_keys.cpp","runtime/ime/Psycho_ime.cpp","runtime/focus/Psycho_focus.cpp","runtime/downloads/Psycho_downloads.cpp","runtime/permissions/Psycho_permissions.cpp","runtime/private/Psycho_private.cpp","runtime/diagnostics/Psycho_diagnostics.cpp","runtime/crash/Psycho_crash.cpp","runtime/logging/Psycho_logging.cpp","runtime/commandline/Psycho_commandline.cpp"]
+RUNTIME=["runtime/app/Psycho_instance.cpp","runtime/app/Psycho_instance_win32.cpp","runtime/ipc/Psycho_bus.cpp","runtime/broker/Psycho_broker.cpp","runtime/broker/Psycho_renderer_harness.cpp","runtime/broker/Psycho_renderer_process.cpp","runtime/broker/Psycho_renderer_farm.cpp","runtime/process/Psycho_process.cpp","runtime/process/Psycho_process_win32.cpp","runtime/process/Psycho_process_transport.cpp","runtime/renderer/Psycho_renderer_worker.cpp","runtime/renderer/Psycho_renderer_main.cpp","runtime/window/Psycho_window.cpp","runtime/window/Psycho_window_win32.cpp","runtime/surface/Psycho_surface.cpp","runtime/surface/Psycho_surface_win32.cpp","runtime/tabs/Psycho_tabs.cpp","runtime/content/Psycho_content.cpp","runtime/internal/Psycho_internal.cpp","runtime/bridge/Psycho_bridge.cpp","runtime/apphost/Psycho_apphost.cpp","runtime/services/Psycho_services.cpp","runtime/keys/Psycho_keys.cpp","runtime/ime/Psycho_ime.cpp","runtime/focus/Psycho_focus.cpp","runtime/downloads/Psycho_downloads.cpp","runtime/permissions/Psycho_permissions.cpp","runtime/private/Psycho_private.cpp","runtime/diagnostics/Psycho_diagnostics.cpp","runtime/diagnostics/Psycho_diagnostics_page.cpp","runtime/crash/Psycho_crash.cpp","runtime/logging/Psycho_logging.cpp","runtime/commandline/Psycho_commandline.cpp","runtime/settings/Psycho_settings.cpp","runtime/vault/Psycho_vault_service.cpp"]
 RUNTIME_TESTS=["runtime/tests/Psycho_runtime_tests.cpp","runtime/tests/Psycho_runtime_integration_tests.cpp","runtime/tests/Psycho_renderer_harness_tests.cpp","runtime/tests/Psycho_renderer_process_tests.cpp"]
 def run(cmd,env=None):
     print("+",subprocess.list2cmdline([str(x) for x in cmd]),flush=True)
@@ -69,13 +69,26 @@ def main():
         + body + ";\n} // namespace pv\n", encoding="utf-8")
     # My browser UI is part of the one executable, not a loose file that a
     # renderer could resolve from an arbitrary working directory.
-    ui_html=(ROOT/"ui/index.html").read_text(encoding="utf-8")
-    ui_js=(ROOT/"ui/app.js").read_text(encoding="utf-8")
-    assert ")PVUIHTML\"" not in ui_html and ")PVUIJS\"" not in ui_js
+    # Every page and shared asset under ui/ (not README or fixtures) is embedded in a table the
+    # shell serves from. A literal is cut into pieces under MSVC's size cap, always right after
+    # an ASCII byte so a UTF-8 sequence is never split between two literals.
+    ui_types={".html":"text/html; charset=utf-8",".css":"text/css; charset=utf-8",".js":"text/javascript; charset=utf-8"}
+    entries=[]
+    for path in sorted((ROOT/"ui").iterdir()):
+        if path.suffix not in ui_types or not path.is_file(): continue
+        raw=path.read_bytes()
+        assert b")PVUI\"" not in raw, path
+        pieces=[];start=0
+        while start<len(raw):
+            end=min(start+12000,len(raw))
+            while end<len(raw) and raw[end-1]>=0x80: end-=1
+            pieces.append(raw[start:end].decode("utf-8"));start=end
+        literal="\n".join('R"PVUI('+piece+')PVUI"' for piece in pieces) or '""'
+        entries.append('    {"%s", "%s", %s}'%(path.name,ui_types[path.suffix],literal))
     ui_body=(
         "#pragma once\nnamespace pv {\n"
-        + 'inline const char kPVAppUiHtml[] = R"PVUIHTML(' + ui_html + ')PVUIHTML";\n'
-        + 'inline const char kPVAppUiJs[] = R"PVUIJS(' + ui_js + ')PVUIJS";\n'
+        + "struct PVUiAsset { const char *name, *mime, *data; };\n"
+        + "inline const PVUiAsset kPVUiAssets[] = {\n" + ",\n".join(entries) + "\n};\n"
         + "} // namespace pv\n"
     )
     (out/"Psycho_embedded_ui.hpp").write_text(ui_body, encoding="utf-8")
@@ -119,7 +132,7 @@ def main():
             cmd+=["-pthread","-o",str(out/name)]
             cmd+= ["-l"+l for l in libs]
         run(cmd,env)
-    winlibs=["kernel32","user32","gdi32","d2d1","dwrite","advapi32","userenv","bcrypt","winhttp","shell32","ole32","dwmapi","ws2_32","crypt32","secur32","avrt"]
+    winlibs=["kernel32","user32","gdi32","d2d1","dwrite","advapi32","userenv","bcrypt","winhttp","shell32","ole32","dwmapi","ws2_32","crypt32","secur32","avrt","comdlg32"]
     if args.target in ("all","engine"):
         target("pv-engine",ENGINE+["tools/Psycho_engine_cli.cpp"],winlibs if windows else [])
     if args.target in ("all","tests"):

@@ -1,5 +1,6 @@
 #include "Psycho_image.hpp"
 #include "Psycho_raster.hpp"
+#include <functional>
 #include <cstring>
 #ifdef _WIN32
 #define NOMINMAX
@@ -117,7 +118,7 @@ uint32_t gradient_shade(const Gradient &gradient, double x, double y) {
     return 0x00000000u;
   double t = 0;
   if (gradient.radial) {
-    double dx = x - gradient.x0, dy = y - gradient.y0;
+    double dx = x - gradient.x0, dy = (y - gradient.y0) / std::max(gradient.aspect, 0.0001);
     double distance = std::sqrt(dx * dx + dy * dy);
     double span = gradient.r1 - gradient.r0;
     t = span > 0.0001 ? (distance - gradient.r0) / span : 0;
@@ -138,11 +139,18 @@ uint32_t gradient_shade(const Gradient &gradient, double x, double y) {
     const GradientStop &left = gradient.stops[i - 1];
     double span = right.at - left.at;
     double f = span > 0.0001 ? (t - left.at) / span : 0;
-    auto mix = [&](int shift) {
-      double a = double((left.color >> shift) & 255), b = double((right.color >> shift) & 255);
-      return uint32_t(a + (b - a) * f);
+    // Interpolate premultiplied by alpha, as CSS does: a fade to transparent keeps its colour
+    // instead of darkening toward the (black) colour of a transparent stop.
+    const double alpha_left = double(left.color >> 24) / 255.0, alpha_right = double(right.color >> 24) / 255.0;
+    const double alpha = alpha_left + (alpha_right - alpha_left) * f;
+    auto channel = [&](int shift) {
+      const double a = double((left.color >> shift) & 255) * alpha_left;
+      const double b = double((right.color >> shift) & 255) * alpha_right;
+      const double premultiplied = a + (b - a) * f;
+      return uint32_t(std::clamp(alpha > 0.0001 ? premultiplied / alpha : 0.0, 0.0, 255.0) + 0.5);
     };
-    return (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0);
+    return (uint32_t(std::clamp(alpha * 255.0 + 0.5, 0.0, 255.0)) << 24) | (channel(16) << 16) |
+           (channel(8) << 8) | channel(0);
   }
   return gradient.stops.back().color;
 }
@@ -315,9 +323,21 @@ struct SelectedFamily {
   std::wstring name;
   IDWriteFontCollection *collection = nullptr;
 };
+// The system collection is only fetched when a family that is not the bundled UI font
+// has to be looked up: enumerating it is the slow part of DirectWrite start-up, and a
+// page whose first family is the UI font never needs it.
 static SelectedFamily first_installed_family(std::string_view css_stack,
-                                             IDWriteFontCollection *collection,
+                                             const std::function<IDWriteFontCollection *()> &system_collection,
                                              IDWriteFontCollection *ui_collection) {
+  IDWriteFontCollection *collection = nullptr;
+  bool fetched = false;
+  auto system = [&]() {
+    if (!fetched) {
+      fetched = true;
+      collection = system_collection();
+    }
+    return collection;
+  };
   std::wstring stack = wide_text(css_stack.empty() ? "Segoe UI" : css_stack);
   size_t start = 0;
   while (start < stack.size()) {
@@ -351,7 +371,7 @@ static SelectedFamily first_installed_family(std::string_view css_stack,
     if (!candidate.empty()) {
       UINT32 index = 0;
       BOOL exists = FALSE;
-      if (SUCCEEDED(collection->FindFamilyName(candidate.c_str(), &index, &exists)) && exists) {
+      if (system() && SUCCEEDED(collection->FindFamilyName(candidate.c_str(), &index, &exists)) && exists) {
         ComPtr<IDWriteFontFamily> family;
         ComPtr<IDWriteLocalizedStrings> names;
         WCHAR locale[LOCALE_NAME_MAX_LENGTH]{};
@@ -378,7 +398,7 @@ static SelectedFamily first_installed_family(std::string_view css_stack,
     }
     start = end + 1;
   }
-  return {L"Segoe UI", collection};
+  return {L"Segoe UI", system()};
 }
 
 struct DirectWriteContext {
@@ -426,12 +446,16 @@ struct DirectWriteContext {
     return true;
   }
 
+  IDWriteFontCollection *system_collection() {
+    if (!font_collection && write_factory)
+      write_factory->GetSystemFontCollection(&font_collection, FALSE);
+    return font_collection.Get();
+  }
+
   bool ready() {
     if (!write_factory && FAILED(DWriteCreateFactory(
                                 DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                 reinterpret_cast<IUnknown **>(write_factory.GetAddressOf()))))
-      return false;
-    if (!font_collection && FAILED(write_factory->GetSystemFontCollection(&font_collection, FALSE)))
       return false;
     if (!d2d_factory && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
                                                  d2d_factory.GetAddressOf())))
@@ -456,7 +480,9 @@ struct DirectWriteContext {
     const double clamped_size = size64 / 64.0;
     const int effective_weight = weight >= 1 && weight <= 1000 ? weight : (bold ? 700 : 400);
     load_ui_font();
-    SelectedFamily selected = first_installed_family(family, font_collection.Get(), ui_collection.Get());
+    SelectedFamily selected = first_installed_family(
+        family, [this] { return system_collection(); }, ui_collection.Get());
+    if (!selected.collection) return nullptr;
     std::wstring key = selected.name + (selected.collection == ui_collection.Get() ? L"|bundled|" : L"|system|") +
                        std::to_wstring(size64) + L"|" + std::to_wstring(effective_weight);
     auto found = formats.find(key);

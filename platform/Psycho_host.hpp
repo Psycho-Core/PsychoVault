@@ -48,10 +48,12 @@ public:
   void pointer_down(double x, double y);
   void pointer_up(double x, double y);
   void click(double x, double y);
+  void context_menu(double x, double y);
   void key(const std::string &key, const std::string &text);
   void key_up(const std::string &key);
   std::string edit_clipboard(bool cut);
   void paste_text(const std::string &text);
+  void app_message(const Json &message);
   void composition_start();
   void composition_update(const std::string &text, size_t caret);
   void composition_commit(const std::string &text);

@@ -173,6 +173,25 @@ bool parse_command_line(const std::vector<std::string> &arguments,
     } else if (argument == "--diagnostics") {
       if (!once(argument)) return false;
       options.diagnostics = true;
+    } else if (argument == "--smoke-services") {
+      if (!once(argument)) return false;
+      options.smoke_services = true;
+    } else if (argument == "--no-chrome") {
+      if (!once(argument)) return false;
+      options.no_chrome = true;
+    } else if (argument == "--chrome") {
+      if (!once(argument)) return false;
+      options.chrome = true;
+    } else if (argument == "--smoke-settings") {
+      if (!once(argument)) return false;
+      options.smoke_settings = true;
+    } else if (argument == "--smoke-chrome") {
+      if (!once(argument)) return false;
+      options.smoke_chrome = true;
+      options.chrome = true;
+    } else if (argument == "--smoke-tabs") {
+      if (!once(argument)) return false;
+      options.smoke_tabs = true;
     } else if (argument == "--smoke") {
       if (!once(argument)) return false;
       options.smoke = true;
@@ -189,6 +208,18 @@ bool parse_command_line(const std::vector<std::string> &arguments,
       (!options.smoke || options.capture_path.empty()))
     return refuse(error, "commandline.smoke-bridge-mode",
                   "--smoke-bridge-url requires --smoke and --capture");
+  if (options.smoke_services && (!options.smoke || options.capture_path.empty()))
+    return refuse(error, "commandline.smoke-services-mode",
+                  "--smoke-services requires --smoke and --capture");
+  if (options.smoke_tabs && (!options.smoke || options.capture_path.empty()))
+    return refuse(error, "commandline.smoke-tabs-mode",
+                  "--smoke-tabs requires --smoke and --capture");
+  if (options.smoke_settings && (!options.smoke || options.capture_path.empty()))
+    return refuse(error, "commandline.smoke-settings-mode",
+                  "--smoke-settings requires --smoke and --capture");
+  if (options.smoke_chrome && (!options.smoke || options.capture_path.empty()))
+    return refuse(error, "commandline.smoke-chrome-mode",
+                  "--smoke-chrome requires --smoke and --capture");
   return true;
 }
 
