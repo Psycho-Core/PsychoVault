@@ -11,6 +11,8 @@
 #include "../engine/Psycho_encoding.hpp"
 #include "../platform/Psycho_dns.hpp"
 #include "../platform/Psycho_http_client.hpp"
+#include "../platform/Psycho_redirect.hpp"
+#include <deque>
 #include "../platform/Psycho_vault.hpp"
 #include "../platform/Psycho_spell.hpp"
 #include "Psycho_image_fixtures.hpp"
@@ -497,13 +499,16 @@ static const char *const kVec_dyn_plain = "64656c74612072657475726e2066756e63746
 struct ScriptedStream : Stream {
   std::vector<std::string> replies;  // one per request
   std::string inbox;
-  std::string written;
+  std::string written, log;
+  std::string *sink = nullptr;  // where the request bytes also go, so a test can read them after the stream is gone
   size_t served = 0;
   bool dead = false;
   uint64_t *clock = nullptr;
   uint64_t cost_per_read = 0;
   bool write_all(const uint8_t *data, size_t size, std::string &) override {
     written.append(reinterpret_cast<const char *>(data), size);
+    log.append(reinterpret_cast<const char *>(data), size);
+    if (sink) sink->append(reinterpret_cast<const char *>(data), size);
     if (written.find("\r\n\r\n") != std::string::npos && served < replies.size()) {
       inbox += replies[served++];
       written.clear();
@@ -3183,6 +3188,207 @@ int main() {
       auto none = client.fetch(get);
       CHECK(!none.ok && none.error_code == "net.connect");
     }
+  }
+  // ---- P4/S103: redirects and authentication, with scripted servers and a fake credential prompt.
+  {
+    CHECK(md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e" && md5_hex("abc") == "900150983cd24fb0d6963f7d28e17f72" &&
+          md5_hex("message digest") == "f96b697d7cb7938d525a2f31aaf161d0" &&
+          md5_hex("12345678901234567890123456789012345678901234567890123456789012345678901234567890") == "57edf4a22be3c955ac49da2e2107b67a");
+    CHECK(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    // RFC 2617 section 3.5 and RFC 7616 section 3.9.1 worked examples.
+    AuthChallenge md5c;
+    md5c.scheme = "digest";
+    md5c.params = {{"realm", "testrealm@host.com"}, {"nonce", "dcd98b7102dd2f0e8b11d0f600bfb0c093"}, {"qop", "auth,auth-int"}, {"opaque", "5ccc069c403ebaf9f0171e9517f40e41"}};
+    DigestState state;
+    std::string value, why;
+    CHECK(digest_authorization(md5c, "Mufasa", "Circle Of Life", "GET", "/dir/index.html", "0a4f113b", state, value, why));
+    CHECK(value.find("response=\"6629fae49393a05397450978507c4ef1\"") != std::string::npos && value.find("nc=00000001") != std::string::npos &&
+          value.find("opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"") != std::string::npos && value.find("qop=auth, nc=") != std::string::npos && value.find("auth-int") == std::string::npos);
+    CHECK(digest_authorization(md5c, "Mufasa", "Circle Of Life", "GET", "/dir/index.html", "0a4f113b", state, value, why) && value.find("nc=00000002") != std::string::npos);
+    AuthChallenge shac;
+    shac.scheme = "digest";
+    shac.params = {{"realm", "http-auth@example.org"}, {"nonce", "7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v"}, {"qop", "auth, auth-int"}, {"algorithm", "SHA-256"}};
+    DigestState fresh;
+    CHECK(digest_authorization(shac, "Mufasa", "Circle of Life", "GET", "/dir/index.html", "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ", fresh, value, why) &&
+          value.find("response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\"") != std::string::npos && value.find("algorithm=SHA-256") != std::string::npos);
+    AuthChallenge legacy;  // RFC 2069 form: no qop, so no nc or cnonce
+    legacy.scheme = "digest";
+    legacy.params = {{"realm", "r"}, {"nonce", "n1"}};
+    DigestState none;
+    CHECK(digest_authorization(legacy, "u", "p", "GET", "/x", "ignored", none, value, why) && value.find("cnonce") == std::string::npos &&
+          value.find("response=\"64026ff7531da42d94af2e92d57f1033\"") != std::string::npos);
+    AuthChallenge only_int = md5c;
+    only_int.params[2].second = "auth-int";
+    CHECK(!digest_authorization(only_int, "u", "p", "GET", "/x", "c", none, value, why) && why.find("auth-int") != std::string::npos);
+    CHECK(!digest_authorization(legacy, "bad\"user", "p", "GET", "/x", "c", none, value, why));
+    AuthChallenge unknown_alg = md5c;
+    unknown_alg.params.push_back({"algorithm", "SHA-512-256"});
+    CHECK(!digest_authorization(unknown_alg, "u", "p", "GET", "/x", "c", none, value, why));
+    CHECK(basic_authorization("Aladdin", "open sesame") == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+
+    auto parsed = parse_challenges({"Basic realm=\"a, b\", Digest realm=\"x\\\"y\", nonce=\"n\", qop=\"auth,auth-int\", algorithm=SHA-256", "Negotiate abc123==, Bearer"});
+    CHECK(parsed.size() == 4 && parsed[0].scheme == "basic" && parsed[0].param("realm") == "a, b");
+    CHECK(parsed[1].scheme == "digest" && parsed[1].param("realm") == "x\"y" && parsed[1].param("qop") == "auth,auth-int" && parsed[1].param("algorithm") == "SHA-256");
+    CHECK(parsed[2].scheme == "negotiate" && parsed[2].param("token68") == "abc123==" && parsed[3].scheme == "bearer");
+    CHECK(parse_challenges({"", ",,,", "=", "\"\"\""}).size() <= 1);  // garbage never throws
+    CHECK(choose_challenge(parsed).scheme == "digest" && choose_challenge(parsed).param("algorithm") == "SHA-256");
+    CHECK(choose_challenge(parse_challenges({"Negotiate", "Bearer realm=x"})).scheme.empty());
+    CHECK(choose_challenge(parse_challenges({"Basic realm=a, Digest realm=b, nonce=n"})).scheme == "digest");
+
+    // Scripted servers: each reply closes its connection, so every request takes the next script entry.
+    uint64_t clock = 1000;
+    std::vector<std::string> replies;
+    std::deque<std::string> logs;
+    auto run_follow = [&](FetchRequest request, FollowOptions options) {
+      logs.clear();
+      size_t next = 0;
+      ConnectionPool pool([&](const PoolKey &, int, std::string &error) -> std::unique_ptr<Stream> {
+        if (next >= replies.size()) { error = "no more scripted replies"; return nullptr; }
+        auto s = std::make_unique<ScriptedStream>();
+        s->replies = {replies[next++]};
+        logs.emplace_back();
+        s->sink = &logs.back();
+        return s;
+      }, [&] { return clock; });
+      HttpClient client(pool, [&] { return clock; });
+      return follow(client, request, options);
+    };
+    auto moved = [](int code, const std::string &where) {
+      return "HTTP/1.1 " + std::to_string(code) + " Moved\r\nLocation: " + where + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    };
+    const std::string done = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
+    FetchRequest start;
+    start.host = "a.test";
+    start.path = "/start";
+    FollowOptions defaults;
+
+    replies = {moved(301, "/two"), moved(302, "http://b.test:8080/three?x=1"), done};
+    auto r = run_follow(start, defaults);
+    CHECK(r.ok() && r.redirects == 2 && r.last.response.body == "done" && r.chain.size() == 3 && r.final_url == "http://b.test:8080/three?x=1" &&
+          r.chain[1] == "http://a.test/two");
+    // Methods and bodies.
+    FetchRequest post = start;
+    post.method = "POST"; post.body = "a=1"; post.headers = {{"Content-Type", "text/plain"}};
+    for (int code : {301, 302, 303}) {
+      replies = {moved(code, "/next"), done};
+      r = run_follow(post, defaults);
+            CHECK(r.ok() && logs[1].rfind("GET /next", 0) == 0 && logs[1].find("a=1") == std::string::npos && logs[1].find("Content-Type") == std::string::npos);
+    }
+    for (int code : {307, 308}) {
+      replies = {moved(code, "/next"), done};
+      r = run_follow(post, defaults);
+      CHECK(r.ok() && logs[1].rfind("POST /next", 0) == 0 && logs[1].find("a=1") != std::string::npos);
+    }
+    FetchRequest head = start;
+    head.method = "HEAD";
+    replies = {moved(303, "/next"), done};
+    r = run_follow(head, defaults);
+    CHECK(logs.size() == 2 && logs[1].rfind("HEAD /next", 0) == 0);
+    // Credentials and cookies stay with their origin.
+    FetchRequest secret = start;
+    secret.headers = {{"Authorization", "Bearer t"}, {"Cookie", "s=1"}, {"X-Mine", "keep"}, {"X-Token", "tok"}};
+    replies = {moved(302, "/same"), moved(302, "http://other.test/away"), done};
+    FollowOptions strict = defaults;
+    strict.sensitive_headers = {"X-Token"};
+    r = run_follow(secret, strict);
+    CHECK(r.ok() && logs[1].find("Authorization: Bearer t") != std::string::npos && logs[1].find("Cookie: s=1") != std::string::npos);
+    CHECK(logs[2].find("Authorization") == std::string::npos && logs[2].find("Cookie") == std::string::npos &&
+          logs[2].find("X-Token") == std::string::npos && logs[2].find("X-Mine: keep") != std::string::npos);
+    // A port change is another origin.
+    replies = {moved(302, "http://a.test:81/x"), done};
+    r = run_follow(secret, defaults);
+    CHECK(logs[1].find("Authorization") == std::string::npos);
+    // https to http is allowed, and reported.
+    FetchRequest secure = start;
+    secure.scheme = "https"; secure.port = 443;
+    replies = {moved(302, "http://a.test/plain")};
+    replies.push_back(done);
+    // (no TLS provider on Linux: the scripted connector stands in for the whole stack)
+    r = run_follow(secure, defaults);
+    CHECK(r.ok() && r.downgraded);
+    // Loops, limits, bad targets.
+    replies = {moved(302, "/b"), moved(302, "/start"), moved(302, "/b"), moved(302, "/start"), moved(302, "/b"), moved(302, "/start"), done};
+    r = run_follow(start, defaults);
+    CHECK(!r.ok() && r.error_code == "net.redirect-loop");
+    replies.clear();
+    for (int i = 0; i < 25; ++i) replies.push_back(moved(302, "/p" + std::to_string(i)));
+    r = run_follow(start, defaults);
+    CHECK(!r.ok() && r.error_code == "net.too-many-redirects" && r.redirects == 21);
+    FollowOptions three = defaults;
+    three.max_redirects = 3;
+    r = run_follow(start, three);
+    CHECK(r.error_code == "net.too-many-redirects" && r.chain.size() == 4);
+    for (const char *bad : {"javascript:alert(1)", "data:text/html,hi", "file:///etc/passwd", "ftp://x.test/"}) {
+      replies = {moved(302, bad), done};
+      r = run_follow(start, defaults);
+      CHECK(r.error_code == "net.redirect-scheme" && logs.size() == 1);
+    }
+    replies = {"HTTP/1.1 302 Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"};
+    r = run_follow(start, defaults);  // no Location: the 302 page itself is the answer
+    CHECK(r.ok() && r.last.response.status == 302 && r.redirects == 0);
+    replies = {};
+    r = run_follow(start, defaults);
+    CHECK(!r.ok() && r.error_code == "net.connect");
+
+    // Authentication.
+    auto unauthorized = [](const std::string &challenge) {
+      return "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: " + challenge + "\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
+    };
+    int asked = 0;
+    AuthPrompt seen_prompt;
+    FollowOptions with_credentials;
+    with_credentials.cnonce = [] { return std::string("0a4f113b"); };
+    with_credentials.credentials = [&](const AuthPrompt &prompt, std::string &user, std::string &pass) {
+      ++asked; seen_prompt = prompt; user = "Aladdin"; pass = "open sesame"; return true;
+    };
+    FetchRequest guarded = secure;
+    guarded.path = "/private";
+    replies = {unauthorized("Basic realm=\"Vault\""), done};
+    r = run_follow(guarded, with_credentials);
+    CHECK(r.ok() && r.authenticated && asked == 1 && seen_prompt.realm == "Vault" && seen_prompt.secure && seen_prompt.scheme == "basic" &&
+          logs[1].find("Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==") != std::string::npos && logs[0].find("Authorization") == std::string::npos);
+    replies = {unauthorized("Basic realm=\"Vault\""), unauthorized("Basic realm=\"Vault\""), done};
+    asked = 0;
+    r = run_follow(guarded, with_credentials);
+    CHECK(r.last.response.status == 401 && r.credentials_rejected && !r.authenticated && asked == 1 && logs.size() == 2);
+    FollowOptions decline = with_credentials;
+    decline.credentials = [](const AuthPrompt &, std::string &, std::string &) { return false; };
+    replies = {unauthorized("Basic realm=x"), done};
+    r = run_follow(guarded, decline);
+    CHECK(r.last.response.status == 401 && logs.size() == 1);
+    replies = {unauthorized("Basic realm=x"), done};
+    r = run_follow(guarded, defaults);  // no prompt wired at all
+    CHECK(r.last.response.status == 401 && logs.size() == 1);
+    // Basic over plain http needs an explicit yes.
+    replies = {unauthorized("Basic realm=x"), done};
+    asked = 0;
+    r = run_follow(start, with_credentials);
+    CHECK(r.error_code == "net.auth-insecure" && asked == 0 && logs.size() == 1);
+    FollowOptions permissive = with_credentials;
+    permissive.allow_basic_over_http = true;
+    replies = {unauthorized("Basic realm=x"), done};
+    r = run_follow(start, permissive);
+    CHECK(r.ok() && r.authenticated);
+    // Digest over plain http is fine (the password is never sent), with the fixed client nonce.
+    replies = {unauthorized("Digest realm=\"testrealm@host.com\", qop=\"auth,auth-int\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\""), done};
+    FetchRequest digest_start = start;
+    digest_start.path = "/dir/index.html";
+    r = run_follow(digest_start, with_credentials);
+    CHECK(r.ok() && r.authenticated && logs[1].find("response=\"") != std::string::npos && logs[1].find("cnonce=\"0a4f113b\"") != std::string::npos);
+    // A stale nonce is answered again without asking the user again.
+    asked = 0;
+    replies = {unauthorized("Digest realm=\"r\", nonce=\"one\", qop=auth"), unauthorized("Digest realm=\"r\", nonce=\"two\", qop=auth, stale=true"), done};
+    r = run_follow(digest_start, with_credentials);
+    CHECK(r.ok() && asked == 1 && logs.size() == 3 && logs[2].find("nonce=\"two\"") != std::string::npos && logs[2].find("nc=00000001") != std::string::npos);
+    // Only schemes I cannot answer: the 401 stays the answer and nobody is asked.
+    asked = 0;
+    replies = {unauthorized("Negotiate"), done};
+    r = run_follow(guarded, with_credentials);
+    CHECK(r.last.response.status == 401 && asked == 0 && logs.size() == 1);
+    // Credentials do not follow a redirect to another origin.
+    replies = {unauthorized("Basic realm=x"), moved(302, "http://elsewhere.test/"), done};
+    r = run_follow(guarded, permissive);
+    CHECK(r.ok() && logs.size() == 3 && logs[2].find("Authorization") == std::string::npos);
   }
   // ---- P4/S100: name resolution policy, with a fake system resolver so nothing touches the network.
   {
