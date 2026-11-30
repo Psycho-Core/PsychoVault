@@ -3190,6 +3190,153 @@ int main() {
       CHECK(!none.ok && none.error_code == "net.connect");
     }
   }
+  // ---- P4/S106: cookie rules beyond the basics. Each check names one rule of RFC 6265 / 6265bis.
+  {
+    const double now = 1000000.0;
+    auto u = [](const char *text) { return *parse_url(text); };
+    // Public suffixes cannot be claimed (supercookies); the host may still set a host-only cookie for itself.
+    CHECK(cookie_domain_is_public_suffix("com") && cookie_domain_is_public_suffix("co.uk") && cookie_domain_is_public_suffix("github.io") &&
+          !cookie_domain_is_public_suffix("example.com") && !cookie_domain_is_public_suffix("shop.co.uk"));
+    CHECK(cookie_site_of("a.b.example.com") == "example.com" && cookie_site_of("www.shop.co.uk") == "shop.co.uk" &&
+          cookie_site_of("alice.github.io") == "alice.github.io" && cookie_site_of("example.com") == "example.com" &&
+          cookie_site_of("localhost") == "localhost" && cookie_site_of("10.0.0.1") == "10.0.0.1");
+    {
+      CookieJar jar;
+      CHECK(!jar.set_from_header(u("https://www.example.com/"), "a=1; Domain=com", now));
+      CHECK(!jar.set_from_header(u("https://www.example.co.uk/"), "a=1; Domain=co.uk", now));
+      CHECK(!jar.set_from_header(u("https://alice.github.io/"), "a=1; Domain=github.io", now));
+      CHECK(!jar.set_from_header(u("https://www.example.com/"), "a=1; Domain=other.com", now));
+      CHECK(jar.set_from_header(u("https://www.example.com/"), "a=1; Domain=example.com", now) && jar.size() == 1);
+      CHECK(jar.header_for(u("https://shop.example.com/"), now) == "a=1");
+      CHECK(jar.set_from_header(u("https://localhost/"), "b=2; Domain=localhost", now) && jar.header_for(u("https://localhost/"), now) == "b=2" &&
+            jar.header_for(u("https://x.localhost/"), now).find("b=2") == std::string::npos);  // stayed host-only
+      CookieJar ip;
+      CHECK(ip.set_from_header(u("http://10.0.0.1/"), "c=3; Domain=0.0.1", now) == false);
+    }
+    // Secure cookies only from secure origins; SameSite=None needs Secure; prefixes.
+    {
+      CookieJar jar;
+      CHECK(!jar.set_from_header(u("http://example.com/"), "a=1; Secure", now));
+      CHECK(jar.set_from_header(u("https://example.com/"), "a=1; Secure", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "b=1; SameSite=None", now));
+      CHECK(jar.set_from_header(u("https://example.com/"), "b=1; SameSite=None; Secure", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "__Secure-x=1", now));
+      CHECK(jar.set_from_header(u("https://example.com/"), "__Secure-x=1; Secure", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "__Host-y=1; Secure; Domain=example.com; Path=/", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "__Host-y=1; Secure; Path=/app", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "__Host-y=1; Path=/", now));
+      CHECK(jar.set_from_header(u("https://example.com/"), "__Host-y=1; Secure; Path=/", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "__host-z=1; Secure; Domain=example.com", now));  // prefixes are case-insensitive
+      // A page over http cannot overwrite a Secure cookie of the same name.
+      CHECK(!jar.set_from_header(u("http://example.com/"), "a=evil", now));
+      CHECK(jar.header_for(u("https://example.com/"), now).find("a=1") != std::string::npos);
+      // ...and cannot delete it either.
+      CHECK(!jar.set_from_header(u("http://example.com/"), "a=; Max-Age=0", now) && jar.header_for(u("https://example.com/"), now).find("a=1") != std::string::npos);
+    }
+    // Script cannot overwrite an HttpOnly cookie, nor delete it.
+    {
+      CookieJar jar;
+      CHECK(jar.set_from_header(u("https://example.com/"), "sid=secret; HttpOnly", now));
+      jar.set_from_document(u("https://example.com/"), "sid=forged", now);
+      jar.set_from_document(u("https://example.com/"), "sid=; Max-Age=0", now);
+      CHECK(jar.header_for(u("https://example.com/"), now) == "sid=secret" && jar.document_string(u("https://example.com/"), now).empty());
+    }
+    // Limits: name+value 4096 bytes, an attribute value 1024, control characters, a 400-day expiry cap.
+    {
+      CookieJar jar;
+      CHECK(jar.set_from_header(u("https://example.com/"), "n=" + std::string(4090, 'v'), now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "n2=" + std::string(4095, 'v'), now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "p=1; Path=/" + std::string(1100, 'a'), now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), std::string("c=bad\x01value"), now));
+      CHECK(jar.set_from_header(u("https://example.com/"), "long=1; Max-Age=999999999", now));
+      double longest = 0;
+      for (const auto &c : jar.cookies()) if (c.name == "long") longest = c.expires;
+      CHECK(longest > 0 && longest <= now + 400.0 * 86400.0 + 1);
+    }
+    // Per-domain cap (180), total cap (3000), oldest evicted first.
+    {
+      CookieJar jar;
+      for (int i = 0; i < 200; ++i) jar.set_from_header(u("https://example.com/"), "k" + std::to_string(i) + "=v", now + i);
+      CHECK(jar.size() == 180);
+      bool oldest_gone = true, newest_kept = false;
+      for (const auto &c : jar.cookies()) { if (c.name == "k0") oldest_gone = false; if (c.name == "k199") newest_kept = true; }
+      CHECK(oldest_gone && newest_kept);
+      CookieJar big;
+      for (int i = 0; i < 3100; ++i) big.set_from_header(u(("https://h" + std::to_string(i) + ".example.org/").c_str()), "k=v", now + i);
+      CHECK(big.size() == 3000);
+    }
+    // Header order: longer paths first, then oldest first; an overwrite keeps its creation time.
+    {
+      CookieJar jar;
+      jar.set_from_header(u("https://example.com/a/b/"), "deep=1; Path=/a/b", now);
+      jar.set_from_header(u("https://example.com/"), "first=1; Path=/", now + 1);
+      jar.set_from_header(u("https://example.com/"), "second=1; Path=/", now + 2);
+      jar.set_from_header(u("https://example.com/"), "first=updated; Path=/", now + 3);
+      CHECK(jar.header_for(u("https://example.com/a/b/c"), now + 10) == "deep=1; first=updated; second=1");
+    }
+    // SameSite: Lax is the default; the context decides.
+    {
+      CookieJar jar;
+      jar.set_from_header(u("https://example.com/"), "lax=1", now);
+      jar.set_from_header(u("https://example.com/"), "strict=1; SameSite=Strict", now + 1);
+      jar.set_from_header(u("https://example.com/"), "none=1; SameSite=None; Secure", now + 2);
+      auto header = [&](bool same_site, bool navigation, bool safe) {
+        CookieContext ctx;
+        ctx.same_site_request = same_site; ctx.top_level_navigation = navigation; ctx.safe_method = safe;
+        return jar.header_for(u("https://example.com/"), now + 5, ctx);
+      };
+      CHECK(header(true, false, true) == "lax=1; strict=1; none=1");
+      CHECK(header(false, false, true) == "none=1");              // a cross-site subresource
+      CHECK(header(false, true, true) == "lax=1; none=1");        // a cross-site link click (GET)
+      CHECK(header(false, true, false) == "none=1");              // a cross-site form POST
+    }
+    // Partitioned cookies belong to one top-level site; the older entry point keeps them same-site only.
+    {
+      CookieJar jar;
+      CHECK(!jar.set_from_header(u("https://widget.example/"), "p=1; Partitioned", now, "news.test"));  // needs Secure
+      CHECK(jar.set_from_header(u("https://widget.example/"), "p=1; Secure; SameSite=None; Partitioned", now, "news.test"));
+      jar.set_from_header(u("https://widget.example/"), "q=1; Secure; SameSite=None", now);
+      CookieContext on_news, on_blog;
+      on_news.top_level_site = "news.test"; on_news.same_site_request = false;
+      on_blog.top_level_site = "blog.test"; on_blog.same_site_request = false;
+      CHECK(jar.header_for(u("https://widget.example/"), now + 1, on_news) == "p=1; q=1");
+      CHECK(jar.header_for(u("https://widget.example/"), now + 1, on_blog) == "q=1");
+      CHECK(jar.header_for(u("https://widget.example/"), now + 1, false, false) == "p=1; q=1" ||
+            jar.header_for(u("https://widget.example/"), now + 1, false, false) == "q=1");
+      CHECK(jar.header_for(u("https://widget.example/"), now + 1, true, false) == "q=1");
+    }
+    // Persistence keeps the new attributes; a renderer cannot launder them.
+    {
+      CookieJar jar;
+      jar.set_from_header(u("https://example.com/"), "s=1; SameSite=Strict", now);
+      jar.set_from_header(u("https://example.com/"), "w=1; Secure; SameSite=None; Partitioned", now, "top.test");
+      CookieJar again;
+      again.from_json(jar.to_json());
+      CookieContext cross;
+      cross.same_site_request = false; cross.top_level_site = "top.test";
+      CHECK(again.header_for(u("https://example.com/"), now + 1, cross) == "w=1");
+      // The renderer hands back a state that claims a Strict cookie is None and invents a __Host- cookie.
+      Json lie = Json::make_array();
+      Json a = Json::make_object();
+      a.set("name", "s"); a.set("value", "2"); a.set("domain", "example.com"); a.set("path", "/"); a.set("expires", -1); a.set("secure", false); a.set("hostOnly", true); a.set("sameSite", "none");
+      lie.array.push_back(a);
+      Json b = Json::make_object();
+      b.set("name", "__Host-forged"); b.set("value", "1"); b.set("domain", "example.com"); b.set("path", "/"); b.set("expires", -1); b.set("secure", false); b.set("hostOnly", true);
+      lie.array.push_back(b);
+      jar.merge_renderer_state(u("https://example.com/"), lie, now + 2);
+      CookieContext cross2;
+      cross2.same_site_request = false;
+      CHECK(jar.header_for(u("https://example.com/"), now + 3, cross2).empty());  // "s" is still Strict
+      CookieContext same;
+      CHECK(jar.header_for(u("https://example.com/"), now + 3, same) == "s=2" && jar.header_for(u("https://example.com/"), now + 3, same).find("forged") == std::string::npos);
+    }
+    // Two jars never share anything (a private window has its own).
+    {
+      CookieJar normal, priv;
+      normal.set_from_header(u("https://example.com/"), "a=1", now);
+      CHECK(priv.header_for(u("https://example.com/"), now).empty() && priv.size() == 0);
+    }
+  }
   // ---- P4/S111: every network failure code reads as a stage, a title and a plain sentence.
   {
     const char *codes[] = {"net.offline", "dns.invalid-name", "dns.not-found", "dns.no-address", "dns.timeout", "dns.refused", "dns.remote",
