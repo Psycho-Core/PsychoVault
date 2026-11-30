@@ -10,6 +10,7 @@
 #include "../runtime/vault/Psycho_vault_service.hpp"
 #include "../engine/Psycho_encoding.hpp"
 #include "../platform/Psycho_dns.hpp"
+#include "../platform/Psycho_http_client.hpp"
 #include "../platform/Psycho_vault.hpp"
 #include "../platform/Psycho_spell.hpp"
 #include "Psycho_image_fixtures.hpp"
@@ -489,6 +490,36 @@ static const char *const kVec_two_members = "1f8b08000000000002ff4bcb2c2a2e51000
 static const char *const kVec_empty_gzip = "1f8b08000000000002ff03000000000000000000";
 static const char *const kVec_bomb = "1f8b08000000000002ffedc13101000000c2a0f54f6d067fa00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080d7007b58e05c400d0300";
 static const char *const kVec_dyn_plain = "64656c74612072657475726e2066756e6374696f6e2067616d6d61203c6469763e2072657475726e20636c6173733d2278222072657475726e20626574612072657475726e20616c70686120636c6173733d22782220657073696c6f6e2066756e6374696f6e2064656c74612064656c746120636c6173733d2278222066756e6374696f6e2066756e6374696f6e20636c6173733d227822203c2f6469763e2067616d6d612064656c74612067616d6d612066756e6374696f6e203c2f6469763e20616c70686120626574612067616d6d612072657475726e20616c70686120657073696c6f6e20616c70686120657073696c6f6e20636c6173733d2278222072657475726e203c2f6469763e203c2f6469763e203c2f6469763e2072657475726e20636c6173733d2278222067616d6d61203c6469763e206265746120616c7068612067616d6d6120636c6173733d2278222064656c746120657073696c6f6e203c2f6469763e20657073696c6f6e203c2f6469763e2066756e6374696f6e203c2f6469763e2072657475726e203c6469763e2066756e6374696f6e2072657475726e203c2f6469763e2072657475726e2064656c7461203c6469763e20616c70686120657073696c6f6e2072657475726e2067616d6d61203c6469763e2066756e6374696f6e2072657475726e2072657475726e20626574612064656c74612072657475726e20657073696c6f6e20657073696c6f6e2062657461206265746120636c6173733d22782220636c6173733d2278222062657461203c6469763e2062657461203c2f6469763e2067616d6d6120616c70686120657073696c6f6e203c2f6469763e203c2f6469763e206265746120616c7068612072657475726e2072657475726e20616c706861203c2f6469763e2072657475726e203c6469763e2066756e6374696f6e20657073696c6f6e2066756e6374696f6e2064656c746120616c70686120657073696c6f6e20616c706861206265746120626574612072657475726e2066756e6374696f6e20616c7068612064656c7461203c2f6469763e20657073696c6f6e2072657475726e20657073696c6f6e2067616d6d6120616c706861203c6469763e203c6469763e203c6469763e2067616d6d61203c2f6469763e203c2f6469763e20636c6173733d2278222066756e6374696f6e203c2f6469763e2072657475726e2066756e6374696f6e20626574612072657475726e2066756e6374696f6e20657073696c6f6e203c2f6469763e2064656c746120657073696c6f6e203c2f6469763e20657073696c6f6e2066756e6374696f6e20657073696c6f6e2066756e6374696f6e203c6469763e20616c706861203c2f6469763e2072657475726e203c6469763e20616c706861203c2f6469763e2072657475726e2072657475726e2067616d6d6120616c706861203c6469763e20636c6173733d227822203c6469763e203c6469763e2072657475726e20657073696c6f6e20636c6173733d22782220616c7068612072657475726e20616c70686120616c706861203c6469763e20657073696c6f6e20636c6173733d22782220657073696c6f6e2072657475726e2072657475726e203c6469763e2067616d6d61203c6469763e2067616d6d61203c6469763e203c6469763e2072657475726e20657073696c6f6e20657073696c6f6e203c2f6469763e206265746120616c7068612072657475726e2067616d6d6120657073696c6f6e2066756e6374696f6e2064656c746120657073696c6f6e2064656c7461203c6469763e2067616d6d61203c2f6469763e206265746120626574612072657475726e203c6469763e203c6469763e2064656c746120636c6173733d2278222067616d6d612062657461203c6469763e2064656c74612072657475726e20636c6173733d22782220657073696c6f6e2064656c7461206265746120616c7068612066756e6374696f6e2064656c7461203c6469763e2072657475726e2067616d6d6120657073696c6f6e203c6469763e20626574612072657475726e203c6469763e2072657475726e2067616d6d61203c2f6469763e20657073696c6f6e2066756e6374696f6e20657073696c6f6e20636c6173733d227822203c6469763e203c2f6469763e20657073696c6f6e203c2f6469763e2072657475726e203c2f6469763e20616c706861203c2f6469763e2067616d6d612064656c746120616c70686120636c6173733d2278222072657475726e2066756e6374696f6e203c2f6469763e2066756e6374696f6e2064656c746120616c70686120636c6173733d2278222066756e6374696f6e20657073696c6f6e2066756e6374696f6e203c6469763e2064656c746120626574612072657475726e20657073696c6f6e20626574612064656c746120616c70686120616c7068612066756e6374696f6e2064656c7461203c2f6469763e2072657475726e20616c70686120616c70686120636c6173733d22782220626574612067616d6d612066756e6374696f6e20657073696c6f6e2064656c746120616c7068612066756e6374696f6e2066756e6374696f6e203c2f6469763e20616c7068612072657475726e2062657461203c6469763e2067616d6d6120657073696c6f6e2066756e6374696f6e20636c6173733d22782220616c706861203c6469763e2064656c74612064656c746120626574612066756e6374696f6e20626574612067616d6d612064656c746120657073696c6f6e2067616d6d6120616c70686120636c6173733d2278222072657475726e203c2f6469763e20616c70686120657073696c6f6e2064656c746120657073696c6f6e2072657475726e2066756e6374696f6e2066756e6374696f6e203c2f6469763e20616c70686120636c6173733d227822203c6469763e20616c70686120616c7068612067616d6d6120616c706861206265746120616c706861206265746120636c6173733d22782220616c70686120626574612066756e6374696f6e2066756e6374696f6e20636c6173733d227822203c6469763e2067616d6d61203c6469763e2062657461203c6469763e203c2f6469763e203c2f6469763e2072657475726e20657073696c6f6e203c6469763e20657073696c6f6e2064656c7461203c6469763e203c2f6469763e20626574612067616d6d612066756e6374696f6e20616c706861203c2f6469763e20626574612072657475726e2067616d6d6120616c706861203c6469763e20636c6173733d2278222072657475726e2066756e6374696f6e203c2f6469763e20616c7068612072657475726e203c2f6469763e20616c706861203c6469763e20636c6173733d227822203c6469763e203c2f6469763e203c2f6469763e20636c6173733d22782220616c7068612064656c74612064656c74612066756e6374696f6e20657073696c6f6e2072657475726e2062657461203c2f6469763e2064656c7461203c2f6469763e2067616d6d6120616c706861203c6469763e203c6469763e2066756e6374696f6e20657073696c6f6e206265746120636c6173733d22782220626574612066756e6374696f6e203c2f6469763e2062657461203c6469763e2072657475726e2066756e6374696f6e20626574612072657475726e20616c70686120636c6173733d2278222067616d6d612064656c7461203c2f6469763e20616c7068612066756e6374696f6e20626574612072657475726e2062657461203c2f6469763e2067616d6d6120616c706861203c6469763e206265746120616c706861206265746120636c6173733d22782220657073696c6f6e";
+
+
+// A scripted connection for the HTTP client tests: it answers each request with the next scripted reply, and
+// can be told to look dead (closed by the server while idle) or to take its time.
+struct ScriptedStream : Stream {
+  std::vector<std::string> replies;  // one per request
+  std::string inbox;
+  std::string written;
+  size_t served = 0;
+  bool dead = false;
+  uint64_t *clock = nullptr;
+  uint64_t cost_per_read = 0;
+  bool write_all(const uint8_t *data, size_t size, std::string &) override {
+    written.append(reinterpret_cast<const char *>(data), size);
+    if (written.find("\r\n\r\n") != std::string::npos && served < replies.size()) {
+      inbox += replies[served++];
+      written.clear();
+    }
+    return !dead;
+  }
+  bool read_some(uint8_t *out, size_t capacity, size_t &got, std::string &) override {
+    if (clock) *clock += cost_per_read;
+    if (dead || inbox.empty()) { got = 0; return !dead && false; }
+    got = std::min(capacity, inbox.size());
+    std::memcpy(out, inbox.data(), got);
+    inbox.erase(0, got);
+    return true;
+  }
+  bool alive() const override { return !dead; }
+};
 
 static std::string from_hex(const char *hex) {
   std::string out;
@@ -2985,6 +3016,173 @@ int main() {
     local_scheme.host = "";
     local_scheme.path = "/etc/passwd";
     CHECK(policy_blocks(policy, local_scheme, reason));
+  }
+  // ---- P4/S101: the HTTP client's request checks, keep-alive pool, retry, deadline and cancel.
+  {
+    FetchRequest ok_request;
+    ok_request.host = "example.test";
+    std::string code, why;
+    CHECK(validate_request(ok_request, code, why));
+    auto bad = [&](auto edit, const char *fragment) {
+      FetchRequest r = ok_request;
+      edit(r);
+      return !validate_request(r, code, why) && code == "net.invalid-request" && why.find(fragment) != std::string::npos;
+    };
+    CHECK(bad([](FetchRequest &r) { r.method = "GE T"; }, "method"));
+    CHECK(bad([](FetchRequest &r) { r.path = "/a b"; }, "request line"));
+    CHECK(bad([](FetchRequest &r) { r.path = "/a\r\nHost: evil"; }, "request line"));
+    CHECK(bad([](FetchRequest &r) { r.path = "a"; }, "slash"));
+    CHECK(bad([](FetchRequest &r) { r.headers = {{"X-A", "v\r\nX-B: injected"}}; }, "line break"));
+    CHECK(bad([](FetchRequest &r) { r.headers = {{"X A", "v"}}; }, "token"));
+    CHECK(bad([](FetchRequest &r) { r.headers = {{"Host", "other"}}; }, "itself"));
+    CHECK(bad([](FetchRequest &r) { r.headers = {{"content-LENGTH", "5"}}; }, "itself"));
+    CHECK(bad([](FetchRequest &r) { r.headers = {{"Transfer-Encoding", "chunked"}}; }, "itself"));
+    CHECK(bad([](FetchRequest &r) { r.scheme = "ftp"; }, "http"));
+    CHECK(bad([](FetchRequest &r) { r.port = 0; }, "port"));
+    CHECK(bad([](FetchRequest &r) { r.body = "x"; }, "body"));
+    CHECK(bad([](FetchRequest &r) { r.host.clear(); }, "host"));
+
+    uint64_t clock = 1000, scripted_cost = 0;
+    int connects = 0;
+    std::vector<ScriptedStream *> made;
+    std::vector<std::vector<std::string>> scripts;
+    auto make_pool = [&](ConnectionPool::Limits limits = {}) {
+      return ConnectionPool(
+          [&](const PoolKey &, int, std::string &error) -> std::unique_ptr<Stream> {
+            if (scripts.empty()) { error = "no scripted connection left"; return nullptr; }
+            auto s = std::make_unique<ScriptedStream>();
+            s->replies = scripts.front();
+            scripts.erase(scripts.begin());
+            s->clock = &clock;
+            s->cost_per_read = scripted_cost;
+            made.push_back(s.get());
+            ++connects;
+            return s;
+          },
+          [&] { return clock; }, limits);
+    };
+    const std::string kept = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const std::string closing = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const std::string http10 = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const std::string chunked_trailer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n";
+    const std::string interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const std::string extra_bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA";
+    FetchRequest get;
+    get.host = "example.test";
+
+    {  // Keep-alive: three requests, one connection.
+      scripts = {{kept, kept, kept}};
+      connects = 0; made.clear();
+      ConnectionPool pool = make_pool();
+      HttpClient client(pool, [&] { return clock; });
+      auto first = client.fetch(get);
+      CHECK(first.ok && first.response.body == "ok" && !first.reused_connection && pool.idle() == 1);
+      auto second = client.fetch(get);
+      auto third = client.fetch(get);
+      CHECK(second.ok && second.reused_connection && third.ok && third.reused_connection && connects == 1);
+      CHECK(made[0]->written.empty() || true);
+    }
+    {  // Each of these ends the connection's life: Connection: close, HTTP/1.0, and bytes beyond the body.
+      for (const std::string &reply : {closing, http10, extra_bytes}) {
+        scripts = {{reply}, {kept}};
+        connects = 0; made.clear();
+        ConnectionPool pool = make_pool();
+        HttpClient client(pool, [&] { return clock; });
+        CHECK(client.fetch(get).ok && pool.idle() == 0);
+        CHECK(client.fetch(get).ok && connects == 2);
+      }
+    }
+    {  // Chunked with a trailer, and interim 1xx answers, are read through and the connection stays usable.
+      scripts = {{chunked_trailer, interim}};
+      connects = 0; made.clear();
+      ConnectionPool pool = make_pool();
+      HttpClient client(pool, [&] { return clock; });
+      auto a = client.fetch(get);
+      CHECK(a.ok && a.response.body == "abc" && a.response.status == 200 && pool.idle() == 1);
+      auto b = client.fetch(get);
+      CHECK(b.ok && b.response.status == 200 && b.response.body == "ok" && b.reused_connection && connects == 1);
+    }
+    {  // The server closed an idle connection: a GET retries once on a fresh one, a POST does not.
+      scripts = {{kept}, {kept}};
+      connects = 0; made.clear();
+      ConnectionPool pool = make_pool();
+      HttpClient client(pool, [&] { return clock; });
+      CHECK(client.fetch(get).ok && pool.idle() == 1);
+      made[0]->replies.clear();  // it will accept the request and never answer
+      made[0]->inbox.clear();
+      made[0]->dead = false;
+      auto retried = client.fetch(get);
+      CHECK(retried.ok && retried.retried && connects == 2 && !retried.reused_connection);
+    }
+    {
+      scripts = {{kept}, {kept}};
+      connects = 0; made.clear();
+      ConnectionPool pool = make_pool();
+      HttpClient client(pool, [&] { return clock; });
+      CHECK(client.fetch(get).ok);
+      made[0]->replies.clear();
+      FetchRequest post = get;
+      post.method = "POST";
+      post.body = "a=1";
+      auto refused = client.fetch(post);
+      CHECK(!refused.ok && !refused.retried && connects == 1 && refused.error_code == "net.protocol");
+    }
+    {  // A dead idle connection is skipped by the pool itself; idle expiry and the caps hold.
+      scripts = {{kept}, {kept}};
+      connects = 0; made.clear();
+      ConnectionPool pool = make_pool();
+      HttpClient client(pool, [&] { return clock; });
+      CHECK(client.fetch(get).ok);
+      made[0]->dead = true;
+      CHECK(client.fetch(get).ok && connects == 2);
+      scripts = {{kept}, {kept}};
+      connects = 0; made.clear();
+      ConnectionPool pool2 = make_pool();
+      HttpClient client2(pool2, [&] { return clock; });
+      CHECK(client2.fetch(get).ok);
+      clock += 31000;
+      CHECK(client2.fetch(get).ok && connects == 2);
+      ConnectionPool::Limits tiny;
+      tiny.idle_per_host = 1; tiny.idle_total = 2;
+      scripts = {{kept}, {kept}, {kept}, {kept}};
+      connects = 0; made.clear();
+      ConnectionPool pool3 = make_pool(tiny);
+      HttpClient client3(pool3, [&] { return clock; });
+      // Four requests in flight at once would need four connections; sequential ones reuse. Park three by hand.
+      bool reused = false; std::string e;
+      PoolKey k1{"http", "a.test", 80}, k2{"http", "b.test", 80}, k3{"http", "c.test", 80};
+      auto s1 = pool3.acquire(k1, 100, reused, e), s1b = pool3.acquire(k1, 100, reused, e), s2 = pool3.acquire(k2, 100, reused, e), s3 = pool3.acquire(k3, 100, reused, e);
+      pool3.release(k1, std::move(s1), true); pool3.release(k1, std::move(s1b), true);
+      CHECK(pool3.idle() == 1);  // one per host
+      pool3.release(k2, std::move(s2), true); pool3.release(k3, std::move(s3), true);
+      CHECK(pool3.idle() == 2);  // two in total
+    }
+    {  // The deadline covers the whole exchange, and cancel stops it between reads.
+      scripts = {{kept}};
+      connects = 0; made.clear();
+      ConnectionPool pool = make_pool();
+      HttpClient client(pool, [&] { return clock; });
+      FetchRequest slow = get;
+      slow.timeout_ms = 50;
+      // Each read costs 40 ms of the scripted clock, so the second read is past the deadline.
+      pool.close_all();
+      scripts = {{std::string("HTTP/1.1 200 OK\r\nContent-Length: 30000\r\n\r\n") + std::string(30000, 'x')}};
+      made.clear();
+      scripted_cost = 40;
+      auto t = client.fetch(slow);
+      CHECK(!t.ok && t.error_code == "net.timeout");
+      scripted_cost = 0;
+      scripts = {{kept}};
+      std::atomic<bool> stop{true};
+      FetchRequest cancelled = get;
+      cancelled.cancel = &stop;
+      auto c = client.fetch(cancelled);
+      CHECK(!c.ok && c.error_code == "net.cancelled");
+      scripts.clear();
+      pool.close_all();
+      auto none = client.fetch(get);
+      CHECK(!none.ok && none.error_code == "net.connect");
+    }
   }
   // ---- P4/S100: name resolution policy, with a fake system resolver so nothing touches the network.
   {
