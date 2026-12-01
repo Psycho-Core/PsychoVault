@@ -42,7 +42,7 @@ struct Stack {
       request.port = int(parsed->effective_port());
       request.path = (parsed->path.empty() ? "/" : parsed->path) + (parsed->query.empty() ? "" : "?" + parsed->query);
       request.headers = {{"Accept", "application/dns-message"}};
-      request.timeout_ms = 5000;
+      request.timeout_ms = 3000;
       request.max_bytes = 65535;
       const FetchResult result = self.doh_client.fetch(request);
       if (!result.ok) { error = result.error; return false; }

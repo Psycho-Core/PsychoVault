@@ -1,7 +1,10 @@
 // PsychoVault original source. See Psycho_doh.hpp.
 #include "Psycho_doh.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
+#include <memory>
 #include <set>
 
 namespace pv {
@@ -201,11 +204,21 @@ std::string doh_expand_template(const DohConfig &config, const std::string &wire
   return t + (t.find('?') == std::string::npos ? "?dns=" : "&dns=") + encoded;
 }
 
-DnsLookup make_doh_lookup(const DohConfig &config, DohHttpGet http_get, DnsLookup system_lookup) {
-  return [config, http_get, system_lookup](const std::string &name, std::vector<IpAddress> &out, DnsFailure &failure) {
+DnsLookup make_doh_lookup(const DohConfig &config, DohHttpGet http_get, DnsLookup system_lookup,
+                          std::function<uint64_t()> now_ms) {
+  if (!now_ms) now_ms = [] {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+  };
+  auto down_until = std::make_shared<std::atomic<uint64_t>>(0);
+  return [config, http_get, system_lookup, now_ms, down_until](const std::string &name, std::vector<IpAddress> &out, DnsFailure &failure) {
     if (config.mode == DohMode::Off || (config.mode == DohMode::Automatic && config.template_url.empty()))
       return system_lookup(name, out, failure);
     if (config.template_url.empty()) return fail(failure, "dns.refused", "secure DNS is on but no DoH template is set");
+    if (now_ms() < down_until->load()) {
+      // The server was unreachable a moment ago: do not make every name wait to find that out again.
+      if (config.mode == DohMode::Automatic) return system_lookup(name, out, failure);
+      return fail(failure, "dns.refused", "the DoH server could not be reached a moment ago");
+    }
     out.clear();
     DnsFailure last;
     bool any_answer = false, authoritative_miss = false;
@@ -215,7 +228,12 @@ DnsLookup make_doh_lookup(const DohConfig &config, DohHttpGet http_get, DnsLooku
       const std::string url = doh_expand_template(config, query);
       if (url.empty()) return fail(failure, "dns.refused", "the DoH template is not usable (it must be an https address)");
       std::string body, error;
-      if (!http_get || !http_get(url, body, error)) { last = {"dns.refused", "the DoH server could not be reached: " + error}; continue; }
+      if (!http_get || !http_get(url, body, error)) {
+        // A transport failure says the server is not there; asking again for AAAA would only repeat the wait.
+        last = {"dns.refused", "the DoH server could not be reached: " + error};
+        down_until->store(now_ms() + 30000);
+        break;
+      }
       DnsAnswer answer;
       DnsFailure parse_failure;
       if (dns_parse_response(body, name, type, 0, answer, parse_failure)) {

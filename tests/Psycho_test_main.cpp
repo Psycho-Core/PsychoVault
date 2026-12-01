@@ -3292,6 +3292,30 @@ int main() {
     // An NXDOMAIN from the DoH server is an answer; neither mode retries it over plain DNS.
     std::vector<IpAddress> none;
     CHECK(!make_doh_lookup(automatic, get, plain)("nope.example", none, failure) && failure.code == "dns.not-found" && plain_calls == 0);
+    // A server that cannot be reached is asked once (not once per record type), then left alone for 30 seconds.
+    {
+      uint64_t clock = 1000000;
+      int calls = 0, system_calls = 0;
+      bool up = false;
+      DohHttpGet flaky = [&](const std::string &url, std::string &body, std::string &error) {
+        ++calls;
+        if (!up) { error = "connection refused"; return false; }
+        body = from_hex(url.find("AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB") != std::string::npos ? kDns_a : kDns_nodata);
+        return true;
+      };
+      DnsLookup counting = [&](const std::string &, std::vector<IpAddress> &o, DnsFailure &) { ++system_calls; o = {{false, "10.9.9.9"}}; return true; };
+      auto lookup = make_doh_lookup(automatic, flaky, counting, [&] { return clock; });
+      CHECK(lookup("www.example.com", found, failure) && calls == 1 && system_calls == 1);           // one attempt, not two
+      CHECK(lookup("www.example.com", found, failure) && calls == 1 && system_calls == 2);           // not asked again: straight to plain DNS
+      clock += 31000;
+      up = true;
+      CHECK(lookup("www.example.com", found, failure) && calls == 3 && found.size() == 2 && system_calls == 2);   // retried after the pause, and back in use
+      auto strict = make_doh_lookup(secure, flaky, counting, [&] { return clock; });
+      up = false;
+      calls = 0;
+      CHECK(!strict("www.example.com", found, failure) && calls == 1);
+      CHECK(!strict("www.example.com", found, failure) && calls == 1 && failure.message.find("a moment ago") != std::string::npos && system_calls == 2);   // secure: fast failure, never plain DNS
+    }
     DohConfig off;
     http_calls = 0;
     CHECK(make_doh_lookup(off, get, plain)("www.example.com", found, failure) && plain_calls == 1 && http_calls == 0);

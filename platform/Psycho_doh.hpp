@@ -46,6 +46,10 @@ using DohHttpGet = std::function<bool(const std::string &url, std::string &body,
 // person would be a decision I will not make silently), and the system resolver if the DoH server cannot be
 // reached. Secure: DoH only, and a failure is a failure (no fallback to plain DNS).
 using DnsLookup = std::function<bool(const std::string &name, std::vector<IpAddress> &out, DnsFailure &failure)>;
-DnsLookup make_doh_lookup(const DohConfig &config, DohHttpGet http_get, DnsLookup system_lookup);
+// A DoH server that could not be reached is not asked again for 30 seconds (`now_ms` is the clock, steady by
+// default), so a dead server costs one failed attempt, not two for every name: Automatic goes straight to the
+// system resolver meanwhile, and Secure fails at once.
+DnsLookup make_doh_lookup(const DohConfig &config, DohHttpGet http_get, DnsLookup system_lookup,
+                          std::function<uint64_t()> now_ms = {});
 
 } // namespace pv
