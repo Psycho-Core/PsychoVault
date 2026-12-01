@@ -71,3 +71,26 @@ What it found, and the change made for each (re-run to confirm is pending):
 
 Not yet known: whether Wikipedia now completes (needs the next run), and whether a hostile page can still
 make the TLS layer slow, since the handshake has no overall deadline of its own beyond the socket timeout.
+
+## Second and third live runs (46563954553, 46567044571)
+
+The first fix (46563954553) got Wikipedia past the handshake, but turning off live revocation made Windows answer
+"revocation could not be checked" for every certificate and my code reported that as a name mismatch, so every
+https site failed. The correction (commit 2c3641a, run **46567044571**) maps each Windows answer to its own verdict
+(tested on Linux) and accepts "no revocation information". Result of that run, all through my own stack on a
+GitHub-hosted Windows runner:
+
+| Fetch | Result |
+|---|---|
+| `http://example.com/`, `https://example.com/` | 200, gzip undone, second fetch on the same connection |
+| `https://www.iana.org/`, `https://www.wikipedia.org/` | 200, gzip, connection reused |
+| `https://en.wikipedia.org/` | 200 after one redirect, gzip (this failed outright before the handshake fix) |
+| `https://httpbin.org/gzip`, `/redirect/3` | 200; three redirects followed |
+| `expired.badssl.com` | refused, `tls.cert-expired` |
+| `wrong.host.badssl.com` | refused, `tls.cert-name` |
+| `self-signed.badssl.com` | refused, `tls.cert-untrusted` |
+
+Honest limits: the three badssl.com fetches took 0.3-16 seconds, which I attribute to that site (its two
+fetches of one URL differed by a factor of ten) but have not proven; the run is one runner on one day; HTTP/2 is
+not implemented, so a server that insists on it would fail (none of these did); **the browser itself still
+fetches through WinHTTP on the direct path** - this stack is exercised by `pv-net`, not by a page load.
