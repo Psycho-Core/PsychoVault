@@ -3192,6 +3192,144 @@ int main() {
       CHECK(!none.ok && none.error_code == "net.connect");
     }
   }
+  // ---- P4/S109: proxy routing, bypass rules, PAC helpers, PAC result parsing, fail-closed.
+  {
+    auto u = [](const char *text) { return *parse_url(text); };
+    // PAC result parsing.
+    auto servers = parse_pac_result("PROXY a.test:8080; HTTPS b.test:443; SOCKS5 c.test:1080 ; socks d.test:9; DIRECT");
+    CHECK(servers.size() == 5 && servers[0].scheme == "http" && servers[0].host == "a.test" && servers[0].port == 8080 && servers[1].scheme == "https" &&
+          servers[2].scheme == "socks5" && servers[3].scheme == "socks5" && servers[4].empty());
+    CHECK(parse_pac_result("SOCKS4 old.test:1080").empty());                    // never silently upgraded to something it is not
+    CHECK(parse_pac_result("PROXY nohost").empty() && parse_pac_result("PROXY a.test:80abc").empty() && parse_pac_result("PROXY a.test:99999").empty() &&
+          parse_pac_result("PROXY a.test:0").empty() && parse_pac_result("BOGUS a.test:80").empty() && parse_pac_result("").empty() && parse_pac_result(";;;").empty());
+    CHECK(parse_pac_result("proxy a.test:80;PROXY b.test:81")[1].host == "b.test" && parse_pac_result("PROXY [::1]:3128")[0].host == "[::1]");
+    // PAC scripts with a fixed clock and no real DNS.
+    PacHost host;
+    host.now_seconds = [] { return double(1796225445); };   // Wed 2 Dec 2026 15:30:45 UTC
+    host.resolve = [](const std::string &name) -> std::string { return name == "intranet.test" ? "10.1.2.3" : name == "nowhere.test" ? "" : "93.184.216.34"; };
+    auto pac = [&](const char *body, const char *url = "http://www.example.com/") {
+      PacResult r = run_pac(std::string("function FindProxyForURL(url, host) { ") + body + " }", u(url), 400000, &host);
+      return r.ok ? r.raw : "ERR:" + r.error;
+    };
+    CHECK(pac("return isPlainHostName(host) ? 'PROXY plain:1' : 'DIRECT';", "http://box/") == "PROXY plain:1" && pac("return isPlainHostName(host) ? 'PROXY plain:1' : 'DIRECT';") == "DIRECT");
+    CHECK(pac("return dnsDomainIs(host, '.example.com') ? 'A' : 'B';") == "A" && pac("return dnsDomainIs(host, '.example.org') ? 'A' : 'B';") == "B");
+    CHECK(pac("return localHostOrDomainIs(host, 'www.example.com') ? 'A' : 'B';") == "A" && pac("return localHostOrDomainIs(host, 'www') ? 'A' : 'B';", "http://www/") == "A" && pac("return localHostOrDomainIs(host, 'www.example.com') ? 'A' : 'B';", "http://www.other.com/") == "B" &&
+          pac("return localHostOrDomainIs(host, 'www.example.com') ? 'A' : 'B';", "http://www/") == "A");
+    CHECK(pac("return shExpMatch(url, '*/ads/*') ? 'A' : 'B';", "http://x.test/ads/b.js") == "A" && pac("return shExpMatch(host, '*.example.?om') ? 'A' : 'B';") == "A");
+    CHECK(pac("return String(dnsDomainLevels(host));") == "2" && pac("return String(dnsDomainLevels(host));", "http://box/") == "0");
+    CHECK(pac("return dnsResolve('intranet.test');") == "10.1.2.3" && pac("return String(dnsResolve('nowhere.test'));") == "null" && pac("return isResolvable('intranet.test') ? 'Y' : 'N';") == "Y" &&
+          pac("return isResolvable('nowhere.test') ? 'Y' : 'N';") == "N");
+    CHECK(pac("return isInNet('intranet.test', '10.1.0.0', '255.255.0.0') ? 'IN' : 'OUT';") == "IN" && pac("return isInNet('intranet.test', '192.168.0.0', '255.255.0.0') ? 'IN' : 'OUT';") == "OUT" &&
+          pac("return isInNet('10.9.9.9', '10.0.0.0', '255.0.0.0') ? 'IN' : 'OUT';") == "IN");
+    // Date and time helpers, with "now" fixed at Wednesday 2 December 2026, 15:30:45 UTC.
+    CHECK(pac("return weekdayRange('MON', 'FRI') ? 'Y' : 'N';") == "Y" && pac("return weekdayRange('SAT', 'SUN') ? 'Y' : 'N';") == "N" && pac("return weekdayRange('WED') ? 'Y' : 'N';") == "Y" &&
+          pac("return weekdayRange('FRI', 'TUE') ? 'Y' : 'N';") == "N" && pac("return weekdayRange('SAT', 'WED') ? 'Y' : 'N';") == "Y" && pac("return weekdayRange('TUE', 'THU') ? 'Y' : 'N';") == "Y" && pac("return weekdayRange('THU', 'FRI') ? 'Y' : 'N';") == "N" && pac("return weekdayRange('WED', 'GMT') ? 'Y' : 'N';") == "Y" && pac("return weekdayRange('NOPE') ? 'Y' : 'N';") == "N");
+    CHECK(pac("return timeRange(15) ? 'Y' : 'N';") == "Y" && pac("return timeRange(16) ? 'Y' : 'N';") == "N" && pac("return timeRange(9, 17) ? 'Y' : 'N';") == "Y" && pac("return timeRange(22, 6) ? 'Y' : 'N';") == "N" &&
+          pac("return timeRange(15, 30, 15, 31) ? 'Y' : 'N';") == "Y" && pac("return timeRange(15, 31, 16, 0) ? 'Y' : 'N';") == "N" && pac("return timeRange(15, 30, 45, 15, 30, 45) ? 'Y' : 'N';") == "Y" &&
+          pac("return timeRange(15, 30, 46, 15, 30, 59) ? 'Y' : 'N';") == "N" && pac("return timeRange(0, 23, 'GMT') ? 'Y' : 'N';") == "Y" && pac("return timeRange(1, 2, 3) ? 'Y' : 'N';") == "N");
+    CHECK(pac("return dateRange(2) ? 'Y' : 'N';") == "Y" && pac("return dateRange(3) ? 'Y' : 'N';") == "N" && pac("return dateRange('DEC') ? 'Y' : 'N';") == "Y" && pac("return dateRange(2026) ? 'Y' : 'N';") == "Y" &&
+          pac("return dateRange(2025) ? 'Y' : 'N';") == "N" && pac("return dateRange(1, 5) ? 'Y' : 'N';") == "Y" && pac("return dateRange(5, 9) ? 'Y' : 'N';") == "N" &&
+          pac("return dateRange('NOV', 'JAN') ? 'Y' : 'N';") == "Y" && pac("return dateRange('JAN', 'JUN') ? 'Y' : 'N';") == "N" && pac("return dateRange(2025, 2027) ? 'Y' : 'N';") == "Y");
+    CHECK(pac("return dateRange(1, 'DEC', 15, 'DEC') ? 'Y' : 'N';") == "Y" && pac("return dateRange(3, 'DEC', 15, 'DEC') ? 'Y' : 'N';") == "N" &&
+          pac("return dateRange('DEC', 2026, 'FEB', 2027) ? 'Y' : 'N';") == "Y" && pac("return dateRange('JAN', 2026, 'NOV', 2026) ? 'Y' : 'N';") == "N" &&
+          pac("return dateRange(1, 'DEC', 2026, 31, 'DEC', 2026) ? 'Y' : 'N';") == "Y" && pac("return dateRange(3, 'DEC', 2026, 31, 'DEC', 2026) ? 'Y' : 'N';") == "N" && pac("return dateRange(20, 'DEC', 31, 'JAN') ? 'Y' : 'N';") == "N" &&
+          pac("return dateRange(20, 'NOV', 10, 'JAN') ? 'Y' : 'N';") == "Y");
+    host.local_offset_minutes = [] { return 9 * 60; };                // local time is UTC+9: 00:30:45 the next day (Thursday the 3rd)
+    CHECK(pac("return weekdayRange('THU') ? 'Y' : 'N';") == "Y" && pac("return weekdayRange('WED', 'GMT') ? 'Y' : 'N';") == "Y" && pac("return timeRange(0) ? 'Y' : 'N';") == "Y" && pac("return dateRange(3) ? 'Y' : 'N';") == "Y");
+    host.local_offset_minutes = nullptr;
+    // DNS off (what a fail-closed configuration gets): a script cannot make this machine look names up.
+    PacHost dark;
+    dark.dns = false;
+    int dark_lookups = 0;
+    dark.resolve = [&](const std::string &) -> std::string { ++dark_lookups; return "1.2.3.4"; };
+    auto dark_pac = [&](const char *body) {
+      PacResult r = run_pac(std::string("function FindProxyForURL(url, host) { ") + body + " }", u("http://www.example.com/"), 400000, &dark);
+      return r.ok ? r.raw : "ERR:" + r.error;
+    };
+    CHECK(dark_pac("return String(dnsResolve('example.org'));") == "null" && dark_pac("return isResolvable('example.org') ? 'Y' : 'N';") == "N" &&
+          dark_pac("return isInNet('example.org', '0.0.0.0', '0.0.0.0') ? 'IN' : 'OUT';") == "OUT" && dark_lookups == 0);
+    CHECK(dark_pac("return dnsResolve('10.0.0.5');") == "10.0.0.5" && dark_pac("return isInNet('10.0.0.5', '10.0.0.0', '255.0.0.0') ? 'IN' : 'OUT';") == "IN");   // a literal address needs no lookup
+    // Bounds and failures.
+    CHECK(pac("while (true) {}").rfind("ERR:", 0) == 0);                          // a runaway script is stopped, not waited for
+    CHECK(pac("return 1 +;").rfind("ERR:", 0) == 0 && pac("throw 'boom';").find("ERR:") == 0);
+    CHECK(run_pac("var x = 1;", u("http://a.test/"), 400000, &host).error.find("FindProxyForURL") != std::string::npos);
+    CHECK(!run_pac(std::string(300 * 1024, ' '), u("http://a.test/"), 400000, &host).ok);
+  }
+  // ---- P4/S109 (continued): fixed-server routing, bypass lists, fail-closed, configuration validation.
+  {
+    auto u = [](const char *text) { return *parse_url(text); };
+    ProxyServer proxy_a{"http", "proxy-a.test", 8080}, proxy_b{"socks5", "proxy-b.test", 1080}, proxy_c{"https", "proxy-c.test", 443};
+    auto server_ok = [](const char *scheme, const char *host, int port) { ProxyServer s; s.scheme = scheme; s.host = host; s.port = port; return s.valid(); };
+    CHECK(proxy_a.valid() && proxy_b.valid() && proxy_c.valid() && !server_ok("ftp", "x.test", 21) && !server_ok("http", "x.test", 0) && !server_ok("http", "x.test", 70000) &&
+          !server_ok("http", "bad host", 80) && !server_ok("http", "", 80) && !server_ok("http", "a/b", 80));
+    ProxyConfig config;
+    ProxyServer chosen;
+    std::string reason;
+    CHECK(config.route(u("https://example.com/"), chosen, reason) && chosen.empty() && !config.active());                       // direct
+    config.mode = ProxyConfig::Mode::FixedServers;
+    config.single = proxy_a;
+    CHECK(config.route(u("https://example.com/"), chosen, reason) && chosen.host == "proxy-a.test" && config.active());
+    config.single = {};
+    config.http = proxy_a; config.https = proxy_b; config.fallback = proxy_c;
+    CHECK(config.route(u("http://example.com/"), chosen, reason) && chosen.host == "proxy-a.test");
+    CHECK(config.route(u("https://example.com/"), chosen, reason) && chosen.host == "proxy-b.test");
+    config.https = {};
+    CHECK(config.route(u("https://example.com/"), chosen, reason) && chosen.host == "proxy-c.test");                                // the fallback
+    // Bypass rules.
+    config.single = proxy_a;
+    config.bypass = {"<local>", ".corp.test", "*.lan", "10.0.0.0/8", "exact.test", "192.168.1.5"};
+    for (const char *bypassed : {"http://intranet/", "http://app.corp.test/", "http://corp.test/", "http://printer.lan/", "http://10.4.5.6/", "http://exact.test/", "http://192.168.1.5/",
+                                 "http://localhost/", "http://127.0.0.1/", "http://[::1]/"}) {
+      CHECK(config.route(u(bypassed), chosen, reason) && chosen.empty());
+    }
+    for (const char *proxied : {"http://example.com/", "http://notcorp.test/", "http://11.0.0.1/", "http://sub.exact.test/", "http://192.168.1.6/", "http://a.corp.test.evil.com/"}) {
+      CHECK(config.route(u(proxied), chosen, reason) && chosen.host == "proxy-a.test");
+    }
+    config.bypass = {"10.0.0.0/33", "bad/rule", "10.0.0.0/-1"};
+    CHECK(config.route(u("http://10.1.1.1/"), chosen, reason) && chosen.host == "proxy-a.test");                                      // malformed rules match nothing
+    // Fail-closed: a proxy that cannot be used must not become a direct connection.
+    ProxyConfig vpn;
+    vpn.mode = ProxyConfig::Mode::FixedServers;
+    vpn.fail_closed = true;
+    vpn.single = ProxyServer{"http", "", 0};
+    vpn.fallback = ProxyServer{"socks5", "vpn.test", 1080};
+    CHECK(vpn.route(u("https://example.com/"), chosen, reason) && chosen.host == "vpn.test");
+    vpn.fallback = {};
+    CHECK(!vpn.route(u("https://example.com/"), chosen, reason) && reason.find("fail-closed") != std::string::npos && chosen.empty());
+    vpn.fail_closed = false;
+    CHECK(vpn.route(u("https://example.com/"), chosen, reason) && chosen.empty());                                                    // not fail-closed: direct
+    ProxyConfig pac_vpn;
+    pac_vpn.mode = ProxyConfig::Mode::PacScript;
+    pac_vpn.fail_closed = true;
+    pac_vpn.pac = "function FindProxyForURL(u, h) { return 'PROXY pac.test:3128'; }";
+    CHECK(pac_vpn.route(u("https://example.com/"), chosen, reason) && chosen.host == "pac.test" && chosen.port == 3128);
+    pac_vpn.pac = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
+    CHECK(pac_vpn.route(u("https://example.com/"), chosen, reason) && chosen.empty());
+    pac_vpn.pac = "function FindProxyForURL(u, h) { return 'SOCKS4 only.test:1'; }";
+    CHECK(!pac_vpn.route(u("https://example.com/"), chosen, reason) && reason.find("fail-closed") != std::string::npos);        // nothing usable: stop
+    pac_vpn.pac = "syntax error here";
+    CHECK(!pac_vpn.route(u("https://example.com/"), chosen, reason) && reason.find("PAC evaluation failed") != std::string::npos);
+    pac_vpn.pac = "";
+    CHECK(!pac_vpn.route(u("https://example.com/"), chosen, reason));
+    pac_vpn.fail_closed = false;
+    CHECK(pac_vpn.route(u("https://example.com/"), chosen, reason) && chosen.empty());
+    // A PAC under a fail-closed configuration gets no DNS, so it cannot make this machine look a name up.
+    pac_vpn.fail_closed = true;
+    pac_vpn.pac = "function FindProxyForURL(u, h) { return isResolvable('example.invalid') ? 'DIRECT' : 'PROXY dark.test:1'; }";
+    CHECK(pac_vpn.route(u("https://example.com/"), chosen, reason) && chosen.host == "dark.test");
+    // Configuration from JSON.
+    std::string error;
+    auto good = ProxyConfig::from_json(*Json::parse(R"({"mode":"fixed_servers","singleProxy":{"scheme":"socks5","host":"p.test","port":1080},"bypassList":["<local>"],"failClosed":true})"), error);
+    CHECK(good && good->mode == ProxyConfig::Mode::FixedServers && good->single.host == "p.test" && good->fail_closed && good->bypass.size() == 1);
+    CHECK(!ProxyConfig::from_json(*Json::parse(R"({"mode":"carrier-pigeon"})"), error) && error.find("unsupported") != std::string::npos);
+    CHECK(!ProxyConfig::from_json(*Json::parse(R"({"mode":"fixed_servers"})"), error) && error.find("at least one") != std::string::npos);
+    CHECK(!ProxyConfig::from_json(*Json::parse(R"({"mode":"fixed_servers","singleProxy":{"scheme":"ftp","host":"p.test","port":21}})"), error) && error.find("invalid proxy server") != std::string::npos);
+    CHECK(!ProxyConfig::from_json(*Json::parse(R"({"mode":"pac_script"})"), error) && error.find("needs a script") != std::string::npos);
+    CHECK(!ProxyConfig::from_json(Json("not an object"), error));
+    Json round = good->to_json();
+    auto again = ProxyConfig::from_json(round, error);
+    CHECK(again && again->single.host == "p.test" && again->fail_closed && again->mode_name() == "fixed_servers");
+  }
   // ---- P4/S107: the HTTP cache (RFC 9111, private cache).
   {
     auto u = [](const char *text) { return *parse_url(text); };
