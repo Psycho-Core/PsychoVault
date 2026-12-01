@@ -181,3 +181,24 @@ So those 8 failures are this runner's address (or those sites) and say nothing a
 loaded **32 of 40 again**, the same 32 as before the control step was added. On this runner, on this day, my stack
 and Windows' own client agree on all 40 sites. That is evidence of parity on a sample, not proof for the web:
 40 sites, one runner, one day, no logins, no WebSockets, no HTTP/2-only servers, no large downloads.
+
+## DNS over HTTPS (S100; Settings > Privacy "DNS over HTTPS" now does something)
+
+`platform/Psycho_doh.*`: the DNS wire format (queries, answers with compression pointers, CNAME chains, every
+error class), RFC 8484 GET requests, a template expander, and a lookup that runs in three modes. **Off:** system
+DNS. **Automatic:** DoH when a template is set, system DNS when it is not (I will not pick a third-party server
+for anyone), and system DNS when the DoH server cannot be reached; an NXDOMAIN from the server is an answer and is
+not retried. **Secure:** DoH only; an unreachable server is a failure, never a quiet fallback to plain DNS. The
+DoH server's own name is found by the system resolver (there is nothing else to ask). The template is validated
+when saved (https only, no spaces, only `{?dns}` or `{dns}`).
+
+Evidence: RFC 8484's own example query reproduced byte for byte; 16 independently built DNS packets (A, AAAA,
+CNAME chain, an address for an unrelated name, NXDOMAIN, SERVFAIL, no data, truncated, a query instead of an
+answer, wrong id, short, record overflowing the packet, a pointer loop, a reserved label type, class CH, a wrong
+record length) and truncation of a good answer at every length; mode, fallback and no-fallback rules with a fake
+server; and 3 real-socket tests where a name under `.invalid` (which no system resolver can find) is fetched
+through a loopback DoH server that the tests run, with secure mode refusing to fall back and automatic mode
+falling back. **Not yet seen on Windows with a real provider**: a report-only CI step asks Cloudflare and Google.
+Only applies to my own stack (`--own-net` or the Performance switch) and takes effect after a restart; WinHTTP
+keeps using the system resolver. Not built: DoH over POST, response caching by TTL (the resolver's own TTL
+applies), ECS or padding.

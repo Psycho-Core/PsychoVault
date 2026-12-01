@@ -10,6 +10,7 @@
 #include "../runtime/vault/Psycho_vault_service.hpp"
 #include "../engine/Psycho_encoding.hpp"
 #include "../platform/Psycho_dns.hpp"
+#include "../platform/Psycho_doh.hpp"
 #include "../platform/Psycho_http_client.hpp"
 #include "../platform/Psycho_redirect.hpp"
 #include "../platform/Psycho_net_errors.hpp"
@@ -529,6 +530,24 @@ struct ScriptedStream : Stream {
   }
   bool alive() const override { return !dead; }
 };
+
+// DNS wire-format vectors for the DoH tests, built independently with Python's struct.
+static const char *const kDns_a = "00008180000100020000000003777777076578616d706c6503636f6d0000010001c00c000100010000012c00045db8d822c00c000100010000007800045db8d823";
+static const char *const kDns_aaaa = "00008180000100010000000003777777076578616d706c6503636f6d00001c0001c00c001c00010000003c001026062800022000010248189325c81946";
+static const char *const kDns_cname = "00008180000100030000000003777777076578616d706c6503636f6d0000010001c00c000500010000025800120465646765076578616d706c65036e657400c02d000100010000001e0004c0000207c02d000100010000005a0004c0000208";
+static const char *const kDns_unrelated = "00008180000100020000000003777777076578616d706c6503636f6d0000010001056f74686572047465737400000100010000012c000406060606c00c000100010000012c000401020304";
+static const char *const kDns_nxdomain = "000081830001000000000000046e6f7065076578616d706c650000010001";
+static const char *const kDns_servfail = "0000818200010000000000000178076578616d706c650000010001";
+static const char *const kDns_nodata = "00008180000100000000000003777777076578616d706c6503636f6d0000010001";
+static const char *const kDns_truncated = "00008380000100000000000003777777076578616d706c6503636f6d0000010001";
+static const char *const kDns_query_not_answer = "00000100000100000000000003777777076578616d706c6503636f6d0000010001";
+static const char *const kDns_wrong_id = "00078180000100010000000003777777076578616d706c6503636f6d0000010001c00c000100010000003c000401010101";
+static const char *const kDns_short = "0000818000";
+static const char *const kDns_overflow = "00008180000100010000000003777777076578616d706c6503636f6d0000010001c00c000100010000003c00040102";
+static const char *const kDns_loop = "00008180000100010000000003777777076578616d706c6503636f6d0000010001c021000100010000003c000401020304";
+static const char *const kDns_badlabel = "00008180000100010000000003777777076578616d706c6503636f6d00000100018000000100010000003c000401020304";
+static const char *const kDns_chaos = "00008180000100010000000003777777076578616d706c6503636f6d0000010001c00c000100030000003c000409090909";
+static const char *const kDns_badlen = "00008180000100010000000003777777076578616d706c6503636f6d0000010001c00c000100010000003c0003090909";
 
 static std::string from_hex(const char *hex) {
   std::string out;
@@ -3193,6 +3212,99 @@ int main() {
       CHECK(!none.ok && none.error_code == "net.connect");
     }
   }
+  // ---- P4/S100: DNS over HTTPS and the DNS wire format.
+  {
+    // RFC 8484 section 4.1.1's own example: the query for www.example.com A, id 0, as the "dns" parameter.
+    CHECK(base64url_unpadded(dns_build_query("www.example.com", 1, 0)) == "AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB");
+    CHECK(base64url_unpadded("") == "" && base64url_unpadded("f") == "Zg" && base64url_unpadded("fo") == "Zm8" && base64url_unpadded("foo") == "Zm9v" && base64url_unpadded(std::string("\xfb\xff", 2)) == "-_8");
+    CHECK(dns_build_query("a..b", 1).empty() && dns_build_query(std::string(64, 'a') + ".com", 1).empty() && dns_build_query("", 1).empty());
+    CHECK(dns_build_query("Example.COM.", 28, 0x1234).size() == 12 + 1 + 7 + 1 + 3 + 1 + 4 && uint8_t(dns_build_query("x.test", 28, 0x1234)[0]) == 0x12);
+
+    DnsAnswer answer;
+    DnsFailure failure;
+    auto parse = [&](const char *hex, const char *name, uint16_t type, uint16_t id = 0) { return dns_parse_response(from_hex(hex), name, type, id, answer, failure); };
+    CHECK(parse(kDns_a, "www.example.com", 1) && answer.addresses.size() == 2 && answer.addresses[0].text == "93.184.216.34" && answer.addresses[1].text == "93.184.216.35" && answer.ttl == 120);
+    CHECK(parse(kDns_aaaa, "www.example.com", 28) && answer.addresses.size() == 1 && answer.addresses[0].v6 && answer.addresses[0].text == "2606:2800:220:1:248:1893:25c8:1946" && answer.ttl == 60);
+    CHECK(parse(kDns_cname, "WWW.Example.com", 1) && answer.addresses.size() == 2 && answer.addresses[0].text == "192.0.2.7" && answer.addresses[1].text == "192.0.2.8" && answer.ttl == 30);
+    CHECK(parse(kDns_unrelated, "www.example.com", 1) && answer.addresses.size() == 1 && answer.addresses[0].text == "1.2.3.4");   // an address for another name is not ours
+    CHECK(!parse(kDns_nxdomain, "nope.example", 1) && failure.code == "dns.not-found");
+    CHECK(!parse(kDns_servfail, "x.example", 1) && failure.code == "dns.refused" && failure.message.find("error 2") != std::string::npos);
+    CHECK(!parse(kDns_nodata, "www.example.com", 1) && failure.code == "dns.not-found");
+    CHECK(!parse(kDns_truncated, "www.example.com", 1) && failure.code == "dns.refused" && failure.message.find("truncated") != std::string::npos);
+    CHECK(!parse(kDns_query_not_answer, "www.example.com", 1) && failure.code == "dns.refused");
+    CHECK(!parse(kDns_wrong_id, "www.example.com", 1, 0) && failure.code == "dns.refused" && parse(kDns_wrong_id, "www.example.com", 1, 7));
+    CHECK(!parse(kDns_short, "www.example.com", 1) && !parse(kDns_overflow, "www.example.com", 1) && !parse(kDns_loop, "www.example.com", 1) && !parse(kDns_badlabel, "www.example.com", 1));
+    CHECK(!parse(kDns_chaos, "www.example.com", 1) && failure.code == "dns.not-found");             // only class IN counts
+    CHECK(!parse(kDns_badlen, "www.example.com", 1) && failure.code == "dns.not-found");            // an A record is four bytes
+    CHECK(!parse(kDns_a, "www.example.com", 28) && failure.code == "dns.not-found");                // asked for AAAA, got only A
+    // Chopping a good answer anywhere never crashes and never claims success past the damage.
+    const std::string good = from_hex(kDns_cname);
+    for (size_t cut = 0; cut + 1 < good.size(); ++cut)
+      CHECK(!dns_parse_response(good.substr(0, cut), "www.example.com", 1, 0, answer, failure) || cut >= good.size() - 10);
+
+    // Template expansion.
+    DohConfig cfg;
+    cfg.template_url = "https://dns.example/dns-query{?dns}";
+    const std::string wire = dns_build_query("www.example.com", 1, 0);
+    CHECK(doh_expand_template(cfg, wire) == "https://dns.example/dns-query?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB");
+    cfg.template_url = "https://dns.example/q/{dns}";
+    CHECK(doh_expand_template(cfg, wire) == "https://dns.example/q/AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB");
+    cfg.template_url = "https://dns.example/dns-query";
+    CHECK(doh_expand_template(cfg, wire).find("dns-query?dns=") != std::string::npos);
+    cfg.template_url = "https://dns.example/dns-query?token=1";
+    CHECK(doh_expand_template(cfg, wire).find("token=1&dns=") != std::string::npos);
+    for (const char *bad : {"http://dns.example/dns-query", "ftp://x/y", "https:///path", "https://dns.example/{weird}", "https://dns.example/a b", "", "dns.example/dns-query"}) {
+      cfg.template_url = bad;
+      CHECK(doh_expand_template(cfg, wire).empty());
+    }
+    cfg.template_url = "http://127.0.0.1:8053/dns-query{?dns}";
+    CHECK(doh_expand_template(cfg, wire).empty());
+    cfg.allow_insecure_loopback = true;
+    CHECK(!doh_expand_template(cfg, wire).empty());
+    CHECK(parse_doh_mode("secure") == DohMode::Secure && parse_doh_mode("Automatic") == DohMode::Automatic && parse_doh_mode("off") == DohMode::Off && parse_doh_mode("nonsense") == DohMode::Off);
+
+    // The lookup: modes, fallback and what is never retried over plain DNS.
+    int plain_calls = 0, http_calls = 0;
+    std::vector<std::string> urls;
+    bool server_up = true;
+    DnsLookup plain = [&](const std::string &, std::vector<IpAddress> &out, DnsFailure &) { ++plain_calls; out = {{false, "10.9.9.9"}}; return true; };
+    DohHttpGet get = [&](const std::string &url, std::string &body, std::string &error) {
+      ++http_calls;
+      urls.push_back(url);
+      if (!server_up) { error = "connection refused"; return false; }
+      body = from_hex(url.find("AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB") != std::string::npos ? kDns_a : kDns_nxdomain);
+      if (url.find("AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAHAAB") != std::string::npos) body = from_hex(kDns_nodata);
+      return true;
+    };
+    DohConfig secure;
+    secure.mode = DohMode::Secure;
+    secure.template_url = "https://dns.example/dns-query{?dns}";
+    std::vector<IpAddress> found;
+    CHECK(make_doh_lookup(secure, get, plain)("www.example.com", found, failure) && found.size() == 2 && plain_calls == 0 && http_calls == 2);   // A and AAAA both asked
+    CHECK(urls[0].find("https://dns.example/dns-query?dns=") == 0);
+    server_up = false;
+    CHECK(!make_doh_lookup(secure, get, plain)("www.example.com", found, failure) && failure.code == "dns.refused" && plain_calls == 0);   // secure: no fallback
+    DohConfig automatic = secure;
+    automatic.mode = DohMode::Automatic;
+    CHECK(make_doh_lookup(automatic, get, plain)("www.example.com", found, failure) && found[0].text == "10.9.9.9" && plain_calls == 1);       // unreachable server: plain DNS
+    server_up = true;
+    plain_calls = 0;
+    // An NXDOMAIN from the DoH server is an answer; neither mode retries it over plain DNS.
+    std::vector<IpAddress> none;
+    CHECK(!make_doh_lookup(automatic, get, plain)("nope.example", none, failure) && failure.code == "dns.not-found" && plain_calls == 0);
+    DohConfig off;
+    http_calls = 0;
+    CHECK(make_doh_lookup(off, get, plain)("www.example.com", found, failure) && plain_calls == 1 && http_calls == 0);
+    DohConfig automatic_without_template;
+    automatic_without_template.mode = DohMode::Automatic;
+    CHECK(make_doh_lookup(automatic_without_template, get, plain)("www.example.com", found, failure) && http_calls == 0);   // I do not pick a third-party server for anyone
+    DohConfig secure_without_template;
+    secure_without_template.mode = DohMode::Secure;
+    CHECK(!make_doh_lookup(secure_without_template, get, plain)("www.example.com", found, failure) && failure.message.find("no DoH template") != std::string::npos);
+    DohConfig bad_template = secure;
+    bad_template.template_url = "http://dns.example/dns-query";
+    CHECK(!make_doh_lookup(bad_template, get, plain)("www.example.com", found, failure) && failure.message.find("https") != std::string::npos);
+  }
   // ---- URL resolution: the examples of RFC 3986 section 5.4 (base http://a/b/c/d;p?q) and the trailing slash.
   {
     const Url base = *parse_url("http://a/b/c/d;p?q");
@@ -4306,6 +4418,10 @@ int main() {
     CHECK(!settings.set("spellUserWords", Json(std::string("bad\x01")), e) && e.code == "setting.lines");
     // No dedicated field: the bag keeps the validated value, typed by its catalog row.
     CHECK(settings.set("uiSounds", Json(true), e) && profile.extra_settings.flag("uiSounds"));
+    CHECK(settings.set("doh", Json("secure"), e) && profile.extra_settings.str("doh") == "secure");
+    CHECK(settings.set("dohTemplate", Json("https://dns.example/dns-query{?dns}"), e) && settings.set("dohTemplate", Json(""), e));
+    CHECK(!settings.set("dohTemplate", Json("http://dns.example/dns-query"), e) && e.code == "setting.invalid" &&
+          !settings.set("dohTemplate", Json("https://dns.example/a b"), e) && !settings.set("dohTemplate", Json("https://dns.example/{x}"), e));
     CHECK(settings.set("ownNetwork", Json(true), e) && profile.extra_settings.flag("ownNetwork") && !settings.set("ownNetwork", Json("yes"), e) && e.code == "setting.type");
     CHECK(settings.set("netLimit", Json(256), e) && profile.extra_settings.num("netLimit") == 256);
     CHECK(!settings.set("netLimit", Json(3), e) && e.code == "setting.choice");

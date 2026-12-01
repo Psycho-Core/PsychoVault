@@ -28,6 +28,9 @@ void own_fetch_bypass_cache(bool bypass);
 // read them). Only a configuration that resolves to "direct" for this very URL qualifies: no proxy, or a proxy
 // whose bypass list or PAC script says DIRECT here. A refused route (fail-closed) does not qualify either.
 bool own_stack_may_carry(const ProxyConfig &proxy, const Url &url);
+// DNS over HTTPS for names my stack looks up: mode "off", "automatic" or "secure" and the server's template (see
+// Psycho_doh.hpp). Read once, when the stack is first used, so call it at startup.
+void set_own_stack_dns(const std::string &mode, const std::string &template_url, bool allow_insecure_loopback = false);
 
 // One request, redirects included. `initial` has already passed prepare_request in the caller (policy block and
 // the first https upgrade); every later hop is checked here.

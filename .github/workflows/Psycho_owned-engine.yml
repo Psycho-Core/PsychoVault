@@ -91,6 +91,16 @@ jobs:
               Write-Host "CONTROL $u -> $code ($($_.Exception.Message))"
             }
           }
+      - name: Resolve names over DNS-over-HTTPS with my own stack (S100, report only)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # Real DoH over my TLS to a public resolver, then a real fetch to the address it returned. Two providers, so a
+          # single provider being down is not mistaken for a fault in my code.
+          foreach ($template in 'https://cloudflare-dns.com/dns-query{?dns}', 'https://dns.google/dns-query{?dns}') {
+            Write-Host "DoH template: $template"
+            .\build\pv-net.exe --policy --doh-mode secure --doh-template $template --timeout-ms 15000 https://example.com/ https://www.wikipedia.org/ 2>&1 | Tee-Object -Append build/net-doh.txt
+          }
       - name: Run rendering golden suite
         shell: pwsh
         run: |

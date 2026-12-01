@@ -67,7 +67,7 @@ void watchdog() {
 int main(int argc, char **argv) {
   int timeout_ms = 20000, max_redirects = 10, body_bytes = 0;
   bool twice = false, reload = false, policy_mode = false, dnt = false, strip_referrer = false, cookies = false;
-  std::string top_host;
+  std::string top_host, doh_mode = "off", doh_template;
   std::vector<std::string> blocked;
   std::vector<std::string> urls;
   for (int i = 1; i < argc; ++i) {
@@ -82,6 +82,8 @@ int main(int argc, char **argv) {
     else if (arg == "--strip-referrer") strip_referrer = true;
     else if (arg == "--cookies") cookies = true;
     else if (arg == "--reload") reload = true;
+    else if (arg == "--doh-mode" && i + 1 < argc) doh_mode = argv[++i];
+    else if (arg == "--doh-template" && i + 1 < argc) doh_template = argv[++i];
     else if (arg == "--no-cache") own_cache_enable(false);
     else if (arg == "--top-host" && i + 1 < argc) top_host = argv[++i];
     else if (arg == "--block-host" && i + 1 < argc) blocked.push_back(argv[++i]);
@@ -91,6 +93,7 @@ int main(int argc, char **argv) {
     std::cerr << "usage: pv-net [--timeout-ms N] [--max-redirects N] [--twice] [--body-bytes N] URL...\n";
     return 2;
   }
+  set_own_stack_dns(doh_mode, doh_template, true);   // a test tool: a loopback http template is allowed
   CookieJar jar;
   NetworkPolicy network_policy;
   network_policy.user_agent = "PsychoVault-net/0.1";

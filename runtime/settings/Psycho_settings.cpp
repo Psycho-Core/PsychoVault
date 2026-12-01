@@ -281,6 +281,16 @@ bool SettingsService::set(const std::string &key, const Json &value, Error &erro
     error = {"setting.invalid", "'" + key + "': " + why};
     return false;
   };
+  if (key == "dohTemplate" && !text.empty()) {
+    // A DNS-over-HTTPS server is reached over https (RFC 8484), and the template is a single address with at most
+    // one {?dns} or {dns} expression.
+    if (text.rfind("https://", 0) != 0 || text.size() < 12 || text.size() > 512) return refuse("the DoH template must be an https:// address");
+    for (unsigned char c : text)
+      if (c <= 0x20 || c == 0x7f) return refuse("the DoH template cannot contain spaces or control characters");
+    const size_t open = text.find('{');
+    if (open != std::string::npos && text.compare(open, 6, "{?dns}") != 0 && text.compare(open, 5, "{dns}") != 0)
+      return refuse("the only expressions a DoH template may hold are {?dns} and {dns}");
+  }
   if (key == "customSearchEngines") {
     // Every non-empty line must be "shortcut | name | https://...%s", or nothing is saved.
     size_t start = 0, number = 0;

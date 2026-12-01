@@ -1,6 +1,7 @@
 // PsychoVault original source. See Psycho_own_fetch.hpp.
 #include "Psycho_own_fetch.hpp"
 #include "../engine/Psycho_encoding.hpp"
+#include "Psycho_doh.hpp"
 #include "Psycho_net_errors.hpp"
 #include "Psycho_redirect.hpp"
 #include <algorithm>
@@ -12,15 +13,51 @@ namespace pv {
 namespace {
 
 std::atomic<bool> g_enabled{false};
+std::mutex g_dns_mutex;
+DohConfig g_doh;
 std::atomic<uint64_t> g_requests{0};
 
 // One resolver, pool and client for the process, made on first use. They are safe to share between threads.
+// How the name lookups of this stack are made: the DoH server's own name is found with plain system DNS (there is
+// nothing else to ask), and every other name goes through DoH when it is on.
+DohConfig doh_config() {
+  std::lock_guard<std::mutex> lock(g_dns_mutex);
+  return g_doh;
+}
+
 struct Stack {
+  DnsResolver bootstrap{system_dns_seams()};
+  ConnectionPool doh_pool{make_connector(bootstrap), [] { return uint64_t(now_ms()); }};
+  HttpClient doh_client{doh_pool, [] { return uint64_t(now_ms()); }};
+  static DnsResolver::Seams dns_seams(Stack &self) {
+    DnsResolver::Seams seams = system_dns_seams();
+    const DohConfig config = doh_config();
+    if (config.mode == DohMode::Off) return seams;
+    DohHttpGet get = [&self](const std::string &url, std::string &body, std::string &error) {
+      const auto parsed = parse_url(url);
+      if (!parsed || !parsed->network()) { error = "the DoH address is not a web address"; return false; }
+      FetchRequest request;
+      request.scheme = parsed->scheme;
+      request.host = parsed->host;
+      request.port = int(parsed->effective_port());
+      request.path = (parsed->path.empty() ? "/" : parsed->path) + (parsed->query.empty() ? "" : "?" + parsed->query);
+      request.headers = {{"Accept", "application/dns-message"}};
+      request.timeout_ms = 5000;
+      request.max_bytes = 65535;
+      const FetchResult result = self.doh_client.fetch(request);
+      if (!result.ok) { error = result.error; return false; }
+      if (result.response.status != 200) { error = "the DoH server answered " + std::to_string(result.response.status); return false; }
+      body = result.response.body;
+      return true;
+    };
+    seams.system = make_doh_lookup(config, get, seams.system);
+    return seams;
+  }
   HttpCache cache;
   std::mutex cache_mutex;
   std::atomic<bool> cache_on{true};
   std::atomic<uint64_t> hits{0}, revalidated{0}, stored{0};
-  DnsResolver resolver{system_dns_seams()};
+  DnsResolver resolver{dns_seams(*this)};
   ConnectionPool pool{make_connector(resolver), [] { return uint64_t(now_ms()); }};
   HttpClient client{pool, [] { return uint64_t(now_ms()); }};
 };
@@ -66,6 +103,12 @@ bool own_stack_may_carry(const ProxyConfig &proxy, const Url &url) {
   ProxyServer chosen;
   std::string reason;
   return proxy.route(url, chosen, reason) && chosen.empty() && reason.empty();
+}
+void set_own_stack_dns(const std::string &mode, const std::string &template_url, bool allow_insecure_loopback) {
+  std::lock_guard<std::mutex> lock(g_dns_mutex);
+  g_doh.mode = parse_doh_mode(mode);
+  g_doh.template_url = template_url;
+  g_doh.allow_insecure_loopback = allow_insecure_loopback;
 }
 void set_own_stack_enabled(bool enabled) { g_enabled = enabled; }
 void own_fetch_bypass_cache(bool bypass) { t_bypass = bypass; }
