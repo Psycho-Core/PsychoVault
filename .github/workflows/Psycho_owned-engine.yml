@@ -76,6 +76,21 @@ jobs:
           # A failure is a finding about my stack or about that site on that day; it is not a build failure.
           .\build\pv-net.exe --timeout-ms 15000 https://www.google.com/ https://github.com/ https://www.cloudflare.com/ https://www.amazon.com/ https://www.reddit.com/ https://www.bbc.com/ https://www.nytimes.com/ https://stackoverflow.com/ https://www.mozilla.org/ https://www.apple.com/ https://www.microsoft.com/ https://www.youtube.com/ https://x.com/ https://www.linkedin.com/ https://www.netflix.com/ https://archive.org/ https://www.python.org/ https://www.rust-lang.org/ https://go.dev/ https://www.npmjs.com/ https://medium.com/ https://www.wikipedia.org/ https://news.ycombinator.com/ https://duckduckgo.com/ https://www.bing.com/ https://www.paypal.com/ https://www.dropbox.com/ https://slack.com/ https://www.twitch.tv/ https://www.spotify.com/ https://www.ebay.com/ https://www.cnn.com/ https://www.theguardian.com/ https://www.nasa.gov/ https://www.w3.org/ https://developer.mozilla.org/ https://docs.python.org/3/ https://www.gnu.org/ https://httpbin.org/status/200 http://neverssl.com/ 2>&1 | Tee-Object build/net-wide.txt
           Write-Host "pv-net exit code: $LASTEXITCODE"
+      - name: Control for the wide run - the same failing sites through Windows' own HTTP client (report only)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # If Windows' own client is refused or times out the same way from this runner, the cause is the runner's
+          # address or the site, not my network stack.
+          foreach ($u in 'https://www.reddit.com/','https://www.nytimes.com/','https://stackoverflow.com/','https://www.npmjs.com/','https://medium.com/','https://www.ebay.com/','https://www.gnu.org/','http://neverssl.com/') {
+            try {
+              $r = Invoke-WebRequest -UseBasicParsing -Uri $u -TimeoutSec 15 -MaximumRedirection 5
+              Write-Host "CONTROL $u -> $($r.StatusCode)"
+            } catch {
+              $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 'no response' }
+              Write-Host "CONTROL $u -> $code ($($_.Exception.Message))"
+            }
+          }
       - name: Run rendering golden suite
         shell: pwsh
         run: |

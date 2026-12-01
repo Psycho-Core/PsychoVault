@@ -157,3 +157,18 @@ One fetch of each of 40 popular sites through my own stack on a GitHub-hosted Wi
   the browser's headers, and from a non-datacenter address (a person's machine).
 - What the 30 show: HTTPS with gzip, redirects (up to 3 hops), keep-alive, both Wikipedia hosts, Google, GitHub,
   Cloudflare, Amazon, YouTube, X, LinkedIn, Netflix, PayPal and others, each in 34-780 ms.
+
+## Re-run after the slash fix and the deadline change (Windows run 46593608938, commit 044e7f6)
+
+**32 of 40 loaded** (it was 30). `developer.mozilla.org` and `docs.python.org/3/` now load (the slash bug). The same
+8 as before did not: six 403s (reddit, nytimes, stackoverflow, npmjs, medium, ebay) and two connections that never
+completed in 15 s (gnu.org, neverssl.com). A control step now fetches those 8 with Windows' own `Invoke-WebRequest`
+from the same runner, to show whether this is the runner's address or the sites rather than my stack.
+
+**Open and unexplained:** the previous run of this step (46588201127) sat at `www.microsoft.com` until the job's own
+limit cancelled it, 15 minutes, though that site loaded in 122 ms in the run before and the run after. I could not
+reproduce it. Two changes guard against a repeat: reads wait at most a second at a time with the request's deadline
+checked between waits (tested against a server that stalls mid-body and one that drips a byte every 300 ms), and
+`pv-net` has a watchdog that, 10 seconds past a URL's limit, prints the URL and the stage it was in (name lookup,
+connecting, TLS handshake, sending, reading the head, reading the body) and exits. If the hang recurs, that line
+will say where.
