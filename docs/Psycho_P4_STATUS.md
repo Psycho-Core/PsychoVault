@@ -94,3 +94,26 @@ Honest limits: the three badssl.com fetches took 0.3-16 seconds, which I attribu
 fetches of one URL differed by a factor of ten) but have not proven; the run is one runner on one day; HTTP/2 is
 not implemented, so a server that insists on it would fail (none of these did); **the browser itself still
 fetches through WinHTTP on the direct path** - this stack is exercised by `pv-net`, not by a page load.
+
+## The browser's direct path on my own stack (commit c83f008 onward; Windows run 46574915077)
+
+`platform/Psycho_own_fetch.*` is the browser's direct request path on my own DNS policy, sockets, TLS, HTTP client,
+redirect follower and decoders, under the same `NetworkPolicy` the WinHTTP path obeys: the policy check on every
+hop (a blocked host is refused in the middle of a redirect), https upgrades, cookies stored from every answer
+including redirects and sent per hop, the referrer rule, Do-Not-Track, Strict-Transport-Security, `HTTP 404`-style
+errors, the 5-redirect cap, and a POST becoming a GET where a redirect says so (the WinHTTP loop never did that).
+It is **off by default**; `--own-net` turns it on for the process.
+
+Evidence: 18 real-socket tests (Linux locally, Windows in CI) including cookies set on a 302 and sent on the next
+hop, headers, blocking mid-redirect and error formats; and a CI step that runs the app's address-bar-to-fetched-page
+flow with `--own-net`: the page and its image loaded (run 46574915077, green). That step now also requires the
+report to show the stack was on and carried at least two requests, so a silent fallback to WinHTTP cannot pass.
+
+A Windows-only defect found on the way: a refused connection waited out the whole timeout, because a failed
+non-blocking connect is reported in the *except* set of the socket wait and only the write set was waited on. It
+also made the proxy connect and the badssl.com pages slow. Fixed; a test pins "a refusal answers in under 6 s"
+(the loopback suite went from 24 s to 5 s on Windows).
+
+Not done: making it the default (it has had one page and a handful of sites, not a week of browsing); HTTP/2; the
+proxy path through the new client; WebSocket upgrade; a certificate-error page with an override (S110); the disk
+cache tier and wiring the cache in (S107); brotli (blocked on the dictionary).

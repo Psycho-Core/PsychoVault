@@ -12,6 +12,7 @@ namespace pv {
 namespace {
 
 std::atomic<bool> g_enabled{false};
+std::atomic<uint64_t> g_requests{0};
 
 // One resolver, pool and client for the process, made on first use. They are safe to share between threads.
 struct Stack {
@@ -56,9 +57,11 @@ std::string header_value(const HttpResponse &response, const char *name) {
 
 void set_own_stack_enabled(bool enabled) { g_enabled = enabled; }
 bool own_stack_enabled() { return g_enabled.load(); }
+uint64_t own_stack_requests() { return g_requests.load(); }
 
 Resource own_fetch(const Url &initial, const NetworkPolicy &policy, const RequestOptions &options, int timeout_ms,
                    size_t max_bytes) {
+  ++g_requests;
   Resource out;
   out.url = initial.href();
   out.status = 0;  // zero until a response arrives, which is what a fetch() promise rejects on

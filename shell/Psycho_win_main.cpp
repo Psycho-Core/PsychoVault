@@ -1090,6 +1090,7 @@ struct Browser {
     line("Tabs", std::to_string(tabs.size()));
     line("Blocked requests", std::to_string(report ? report->blocked.load() : 0));
     line("Ad and tracker blocking", profile.block_ads ? "on" : "off");
+    line("Network", own_stack_enabled() ? "my own stack (" + std::to_string(own_stack_requests()) + " requests)" : "WinHTTP");
     line("Vault", vault_service ? (vault_service->status().flag("exists") ? (vault_service->status().flag("locked") ? "locked" : "unlocked") : "none") : "unavailable");
     line("Proxy", profile.proxy.active() ? "set" : "none");
     line("History recording", profile.remember_history ? "on" : "off");
@@ -6212,6 +6213,8 @@ static LRESULT wndproc_inner(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         report.set("targetError", target.error);
         report.set("targetTitle", target.frame.str("title"));
         report.set("targetImageCount", double(target.images.size()));
+        report.set("ownStack", own_stack_enabled());
+        report.set("ownStackRequests", double(own_stack_requests()));
         report.set("appScreenshot", b->capture_path + ".app.png");
         report.set("fixtureScreenshot", b->capture_path);
         std::string report_error;

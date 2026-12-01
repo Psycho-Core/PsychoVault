@@ -10,6 +10,8 @@ namespace pv {
 // Turns the own-stack direct path on or off for the whole process.
 void set_own_stack_enabled(bool enabled);
 bool own_stack_enabled();
+// How many requests my own stack has carried since the process started (diagnostics and smoke reports).
+uint64_t own_stack_requests();
 
 // One request, redirects included. `initial` has already passed prepare_request in the caller (policy block and
 // the first https upgrade); every later hop is checked here.
