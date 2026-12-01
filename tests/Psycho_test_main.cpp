@@ -3729,7 +3729,7 @@ int main() {
     const char *codes[] = {"net.offline", "dns.invalid-name", "dns.not-found", "dns.no-address", "dns.timeout", "dns.refused", "dns.remote",
                            "net.connect", "net.timeout", "net.cancelled", "net.protocol", "net.decode", "net.too-large", "net.invalid-request",
                            "net.too-many-redirects", "net.redirect-loop", "net.redirect-scheme", "net.auth-insecure", "net.auth-unsupported",
-                           "net.blocked", "tls.cert-name", "tls.cert-expired", "tls.cert-untrusted", "tls.version", "tls.handshake",
+                           "net.blocked", "tls.cert-name", "tls.cert-expired", "tls.cert-revoked", "tls.cert-untrusted", "tls.version", "tls.handshake",
                            "proxy.connect", "proxy.auth", "proxy.failclosed"};
     for (const char *code : codes) {
       const NetErrorInfo info = describe_net_error(code, "", "example.test");
@@ -3754,6 +3754,12 @@ int main() {
     CHECK(classify_message("I could not decode that response (gzip): the gzip checksum does not match") == "net.decode");
     CHECK(classify_message("that response was larger than I will hold in memory") == "net.too-large");
     CHECK(classify_message("that page redirected more times than I will follow") == "net.too-many-redirects");
+    CHECK(classify_message("the server did not answer in time") == "net.timeout");
+    CHECK(classify_message("the certificate this server sent has expired or is not valid yet, so I stopped") == "tls.cert-expired");
+    CHECK(classify_message("the certificate this server sent is revoked, so I stopped") == "tls.cert-revoked");
+    CHECK(classify_message("the certificate this server sent does not chain to a root I trust, so I stopped") == "tls.cert-untrusted");
+    CHECK(classify_message("the certificate this server sent is not for example.com, so I stopped") == "tls.cert-name");
+    CHECK(classify_message("the TLS handshake with example.com failed (0x80090308)") == "tls.handshake");
     CHECK(classify_message("that server did not send an HTTP response I could read") == "net.protocol");
     CHECK(classify_message("the server answered 500").empty() && classify_message("").empty());
     CHECK(describe_net_error("", "I could not look up example.test", "example.test").code == "dns.not-found");

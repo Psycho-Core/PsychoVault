@@ -3,6 +3,7 @@
 // through the security provider the operating system maintains. A build without a
 // provider refuses the connection rather than sending anything in the clear.
 #include "Psycho_transport.hpp"
+#include <cstring>
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -83,9 +84,12 @@ bool verify_certificate(PCCERT_CONTEXT leaf, const std::string &server_name, std
   // the difference between "this certificate is revoked" and "nobody told me either
   // way". I ask, and I keep the two answers apart below.
   PCCERT_CHAIN_CONTEXT chain = nullptr;
+  // Revocation is answered from what Windows already has (CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY), never by
+  // fetching a CRL or OCSP answer: an online check would tell a certificate authority about every site I visit
+  // and can stall a page for ten seconds or more. A certificate Windows already knows is revoked is refused.
   if (!CertGetCertificateChain(nullptr, leaf, nullptr, leaf->hCertStore, &params,
-                               CERT_CHAIN_CACHE_END_CERT |
-                                   CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+                               CERT_CHAIN_CACHE_END_CERT | CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT |
+                                   CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
                                nullptr, &chain) ||
       !chain) {
     error = "I could not build a certificate chain for this server, so I stopped";
@@ -97,8 +101,13 @@ bool verify_certificate(PCCERT_CONTEXT leaf, const std::string &server_name, std
     CertFreeCertificateChain(chain);
     return false;
   }
+  if (status & CERT_TRUST_IS_NOT_TIME_VALID) {
+    error = "the certificate this server sent has expired or is not valid yet, so I stopped";
+    CertFreeCertificateChain(chain);
+    return false;
+  }
   if ((status & CERT_TRUST_IS_UNTRUSTED_ROOT) || (status & CERT_TRUST_IS_PARTIAL_CHAIN) ||
-      (status & CERT_TRUST_IS_NOT_TIME_VALID) || (status & CERT_TRUST_IS_NOT_SIGNATURE_VALID)) {
+      (status & CERT_TRUST_IS_NOT_SIGNATURE_VALID)) {
     error = "the certificate this server sent does not chain to a root I trust, so I stopped";
     CertFreeCertificateChain(chain);
     return false;
@@ -147,31 +156,28 @@ std::unique_ptr<TlsStream> TlsStream::open(Stream &underneath, const std::string
                         ISC_REQ_EXTENDED_ERROR | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM |
                         ISC_REQ_MANUAL_CRED_VALIDATION;
   bool first = true;
-  for (int round = 0; round < 12; ++round) {
+  for (int round = 0; round < 64; ++round) {
     SecBuffer out_buffer{};
     out_buffer.BufferType = SECBUFFER_TOKEN;
     SecBufferDesc out_desc{SECBUFFER_VERSION, 1, &out_buffer};
+    // Two input buffers: the bytes I have for the provider, and an empty one it fills with SECBUFFER_EXTRA when
+    // it used only part of them (the rest belongs to the next step, or to the first application record).
     SecBuffer in_buffers[2]{};
-    SecBufferDesc in_desc{SECBUFFER_VERSION, 0, in_buffers};
-    if (!first && !impl.incoming.empty()) {
+    SecBufferDesc in_desc{SECBUFFER_VERSION, 2, in_buffers};
+    const bool have_input = !first && !impl.incoming.empty();
+    if (have_input) {
       in_buffers[0].BufferType = SECBUFFER_TOKEN;
       in_buffers[0].pvBuffer = impl.incoming.data();
       in_buffers[0].cbBuffer = DWORD(impl.incoming.size());
-      in_desc.cBuffers = 1;
+      in_buffers[1].BufferType = SECBUFFER_EMPTY;
     }
     DWORD attributes = 0;
     SECURITY_STATUS status =
         InitializeSecurityContextW(&impl.credentials, first ? nullptr : &impl.context,
                                    const_cast<wchar_t *>(wide_name.c_str()), request_flags, 0, 0,
-                                   first || impl.incoming.empty() ? nullptr : &in_desc, 0,
+                                   have_input ? &in_desc : nullptr, 0,
                                    &impl.context, &out_desc, &attributes, &expiry);
     first = false;
-    Bytes extra;
-    if (in_desc.cBuffers > 0 && in_buffers[0].BufferType == SECBUFFER_EXTRA && in_buffers[0].cbBuffer > 0) {
-      auto *from = static_cast<const uint8_t *>(in_buffers[0].pvBuffer);
-      extra.assign(from, from + in_buffers[0].cbBuffer);
-    }
-    impl.incoming = std::move(extra);
     if (out_buffer.cbBuffer > 0 && out_buffer.pvBuffer) {
       bool sent = underneath.write_all(static_cast<const uint8_t *>(out_buffer.pvBuffer),
                                        out_buffer.cbBuffer, error);
@@ -179,30 +185,38 @@ std::unique_ptr<TlsStream> TlsStream::open(Stream &underneath, const std::string
       if (!sent)
         return nullptr;
     }
-    if (status == SEC_E_OK)
-      break;
-    if (status == SEC_I_CONTINUE_NEEDED)
-      ;
-    else if (status == SEC_E_INCOMPLETE_MESSAGE)
-      ;
-    else {
+    auto read_more = [&]() {
+      uint8_t chunk[16384];
+      size_t got = 0;
+      if (!underneath.read_some(chunk, sizeof chunk, got, error) || got == 0) {
+        if (error.empty())
+          error = "the server closed during the TLS handshake";
+        return false;
+      }
+      impl.incoming.insert(impl.incoming.end(), chunk, chunk + got);
+      return true;
+    };
+    if (status == SEC_E_INCOMPLETE_MESSAGE) {
+      // The server's message is split across reads. What I hold is the start of it, so it stays, and the next
+      // read is appended to it; throwing it away would hand the provider garbage (0x80090308).
+      if (!read_more())
+        return nullptr;
+      continue;
+    }
+    if (status != SEC_E_OK && status != SEC_I_CONTINUE_NEEDED) {
       error = status_text(("the TLS handshake with " + server_name + " failed").c_str(), long(status));
       return nullptr;
     }
-    if (impl.incoming.empty()) {
-      // The handshake needs more bytes from the far side before it can continue.
-      uint8_t chunk[16384];
-      size_t got = 0;
-      if (!underneath.read_some(chunk, sizeof chunk, got, error)) {
-        if (error.empty())
-          error = "the server closed during the TLS handshake";
-        return nullptr;
-      }
-      impl.incoming.insert(impl.incoming.end(), chunk, chunk + got);
-      first = false;
-    }
+    // Whatever the provider did not use is kept for the next step.
+    Bytes extra;
+    if (have_input && in_buffers[1].BufferType == SECBUFFER_EXTRA && in_buffers[1].cbBuffer > 0 &&
+        in_buffers[1].cbBuffer <= impl.incoming.size())
+      extra.assign(impl.incoming.end() - std::ptrdiff_t(in_buffers[1].cbBuffer), impl.incoming.end());
+    impl.incoming = std::move(extra);
     if (status == SEC_E_OK)
       break;
+    if (impl.incoming.empty() && !read_more())
+      return nullptr;
   }
   if (!impl.context.dwLower && !impl.context.dwUpper) {
     error = "the TLS handshake with " + server_name + " did not finish";

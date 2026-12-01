@@ -43,6 +43,7 @@ const Row kRows[] = {
     {"net.blocked", NetStage::Blocked, "Blocked", "A rule in this browser blocked the request to %h.", false},
     {"tls.cert-name", NetStage::SecureConnection, "The certificate is for another site", "The secure connection to %h presented a certificate for a different name, so it may not be the real site.", false},
     {"tls.cert-expired", NetStage::SecureConnection, "The certificate has expired", "The secure connection to %h presented an expired certificate. If your clock is wrong, fixing it may help.", false},
+    {"tls.cert-revoked", NetStage::SecureConnection, "The certificate was revoked", "The secure connection to %h presented a certificate its issuer has withdrawn, so I stopped.", false},
     {"tls.cert-untrusted", NetStage::SecureConnection, "The certificate isn't trusted", "The secure connection to %h presented a certificate that no trusted authority vouches for.", false},
     {"tls.version", NetStage::SecureConnection, "An outdated secure connection", "%h only offers an old, weak version of the secure connection, which I will not use.", false},
     {"tls.handshake", NetStage::SecureConnection, "The secure connection failed", "I could not set up a secure connection to %h.", true},
@@ -89,13 +90,15 @@ std::string classify_message(const std::string &message) {
   if (has(m, "my proxy") && (has(m, "look up") || has(m, "reach"))) return "proxy.connect";
   if (has(m, "could not look up") || has(m, "could not resolve")) return "dns.not-found";
   if (has(m, "could not reach") || has(m, "did not accept a connection") || has(m, "could not connect")) return "net.connect";
-  if (has(m, "time limit") || has(m, "timed out") || has(m, "took longer")) return "net.timeout";
+  if (has(m, "time limit") || has(m, "timed out") || has(m, "took longer") || has(m, "did not answer in time")) return "net.timeout";
   if (has(m, "was cancelled")) return "net.cancelled";
   if (has(m, "could not decode") || has(m, "checksum") || has(m, "content encoding")) return "net.decode";
   if (has(m, "larger than i will")) return "net.too-large";
   if (has(m, "redirected more times") || has(m, "too many redirects")) return "net.too-many-redirects";
+  if (has(m, "certificate") && has(m, "revoked")) return "tls.cert-revoked";
   if (has(m, "certificate") && has(m, "expired")) return "tls.cert-expired";
-  if (has(m, "certificate") && (has(m, "name") || has(m, "mismatch"))) return "tls.cert-name";
+  if (has(m, "certificate") && (has(m, "does not chain") || has(m, "root i trust"))) return "tls.cert-untrusted";
+  if (has(m, "certificate") && (has(m, "is not for") || has(m, "name") || has(m, "mismatch"))) return "tls.cert-name";
   if (has(m, "certificate") || has(m, "untrusted")) return "tls.cert-untrusted";
   if (has(m, "tls") || has(m, "secure connection") || has(m, "handshake")) return "tls.handshake";
   if (has(m, "did not send an http response") || has(m, "chunk") || has(m, "content-length") || has(m, "response head")) return "net.protocol";

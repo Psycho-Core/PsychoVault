@@ -1,5 +1,6 @@
 // PsychoVault original source. See Psycho_http_client.hpp.
 #include "Psycho_http_client.hpp"
+#include "Psycho_net_errors.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -237,7 +238,11 @@ ConnectionPool::Connector make_connector(DnsResolver &resolver) {
       if (key.scheme != "https") return base;
       auto tls = TlsStream::open(*base, key.host, attempt_error);
       if (!tls) {
-        error = "tls.handshake|" + attempt_error;
+        {
+          std::string code = classify_message(attempt_error);
+          if (code.rfind("tls.", 0) != 0) code = "tls.handshake";
+          error = code + "|" + attempt_error;
+        }
         return nullptr;
       }
       // The TLS stream reads and writes through the socket stream, so both live as long as the connection.

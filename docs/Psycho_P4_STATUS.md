@@ -51,3 +51,23 @@ so I cannot tie the crash to it, but I have **not found the cause**. Earlier in 
 with `0xC0000142` and also passed on re-run. Two unexplained exit-time failures are a pattern worth a look:
 the teardown order of the browser, its sessions, the settings hub and the renderer farm is the first place to
 read. If it recurs, the next step is to capture a crash dump in CI rather than re-run.
+
+## First live-internet run (Windows run 46559546164, commit 4e6956e)
+
+`pv-net` fetched real sites through my own DNS policy, sockets, Schannel TLS, HTTP client, redirects and
+decoders, twice each. What worked: `http://example.com/`, `https://example.com/`, `https://www.iana.org/` and
+`https://httpbin.org/gzip` (status 200, gzip undone, the second fetch **reused the connection**), and
+`https://httpbin.org/redirect/3` (three hops followed, then 200). The loopback suite (13 tests) also passed on
+Windows.
+
+What it found, and the change made for each (re-run to confirm is pending):
+
+| Finding | Cause | Change |
+|---|---|---|
+| `en.wikipedia.org` and `www.wikipedia.org` failed at once with `0x80090308` (invalid token) | The TLS handshake loop **discarded the bytes it held when the provider said the server's message was incomplete**, so the next call received a torn message. It also asked for the unused-bytes buffer in the wrong slot, so bytes bundled after the handshake were lost | Keep and extend the held bytes on `SEC_E_INCOMPLETE_MESSAGE`; pass two input buffers and read the leftover from the second |
+| `expired.badssl.com` was reported as "does not chain to a root I trust", and three of the badssl fetches took 7-27 seconds | Expiry was lumped in with the untrusted-root check; the chain check **fetched revocation data over the network** (slow, and it tells a certificate authority which sites I visit) | Expiry has its own message and code; revocation now uses only what Windows already has (cache only), like a browser that does not do live OCSP |
+| `wrong.host.badssl.com` and others said "my proxy did not answer in time" | A socket-level message written for the proxy path was used for every connection | Reworded; classified as a timeout |
+| A name mismatch was classified as an untrusted root | `classify_message` looked for the word "name", which the real message does not contain | Classifies "is not for"; one new test per certificate message |
+
+Not yet known: whether Wikipedia now completes (needs the next run), and whether a hostile page can still
+make the TLS layer slow, since the handshake has no overall deadline of its own beyond the socket timeout.

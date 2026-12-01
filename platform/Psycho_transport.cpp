@@ -207,12 +207,12 @@ bool Socket::read_some(uint8_t *out, size_t capacity, size_t &got, std::string &
 #ifdef _WIN32
     int code = WSAGetLastError();
     error = code == WSAETIMEDOUT || code == WSAEWOULDBLOCK
-                ? "my proxy did not answer in time"
-                : "the read from my proxy failed (error " + std::to_string(code) + ")";
+                ? "the server did not answer in time"
+                : "the read from the connection failed (error " + std::to_string(code) + ")";
 #else
     error = errno == EAGAIN || errno == EWOULDBLOCK
-                ? "my proxy did not answer in time"
-                : "the read from my proxy failed (error " + std::to_string(errno) + ")";
+                ? "the server did not answer in time"
+                : "the read from the connection failed (error " + std::to_string(errno) + ")";
 #endif
     return false;
   }
