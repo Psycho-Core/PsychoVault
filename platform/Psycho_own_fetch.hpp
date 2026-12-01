@@ -1,0 +1,31 @@
+// PsychoVault original source. P4: the browser's direct request path on my own stack: my DNS policy, sockets,
+// TLS, HTTP client, redirects and content decoding, under the same NetworkPolicy the WinHTTP path obeys (blocking
+// rules, https upgrades, cookies, referrer, Do-Not-Track, Strict-Transport-Security). It is off unless asked
+// for (the --own-net switch), so the browser keeps using WinHTTP until this path has earned its place.
+#pragma once
+#include "Psycho_cache.hpp"
+#include "Psycho_network.hpp"
+
+namespace pv {
+
+// Turns the own-stack direct path on or off for the whole process.
+void set_own_stack_enabled(bool enabled);
+bool own_stack_enabled();
+// How many requests my own stack has carried since the process started (diagnostics and smoke reports).
+uint64_t own_stack_requests();
+// The HTTP cache this stack reads and fills (memory only; nothing is written to disk). Counters are for the
+// diagnostics page and the tests.
+struct OwnCacheStats { uint64_t hits = 0, revalidated = 0, stored = 0, entries = 0, bytes = 0; };
+OwnCacheStats own_cache_stats();
+void own_cache_clear();
+void own_cache_enable(bool enabled);  // on by default with the stack
+// A request that must not be answered from the cache (a reload): it goes to the server and refreshes the entry.
+// RequestOptions has no such field, so the switch is per call through this thread-local flag.
+void own_fetch_bypass_cache(bool bypass);
+
+// One request, redirects included. `initial` has already passed prepare_request in the caller (policy block and
+// the first https upgrade); every later hop is checked here.
+Resource own_fetch(const Url &initial, const NetworkPolicy &policy, const RequestOptions &options, int timeout_ms,
+                   size_t max_bytes);
+
+} // namespace pv

@@ -3366,6 +3366,11 @@ int run_runtime_bus_tests(int &shared) {
       CommandLineOptions bare;
       Error bare_error;
       RT_CHECK(parse_command_line({"--no-chrome"}, bare, bare_error) && bare.no_chrome && !bare.chrome);
+      CommandLineOptions own;
+      Error own_error;
+      RT_CHECK(parse_command_line({}, own, own_error) && !own.own_net);
+      RT_CHECK(parse_command_line({"--own-net"}, own, own_error) && own.own_net);
+      RT_CHECK(!parse_command_line({"--own-net", "--own-net"}, own, own_error) && own_error.code == "commandline.duplicate-option");
     }
     RT_CHECK(rejected({"--smoke-settings"}, "commandline.smoke-settings-mode"));
     RT_CHECK(rejected({"--private", "--private"}, "commandline.duplicate-option"));

@@ -1,5 +1,7 @@
 #include "Psycho_proxy.hpp"
 #include "../engine/Psycho_js.hpp"
+#include <ctime>
+#include <cmath>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -165,12 +167,15 @@ std::vector<ProxyServer> parse_pac_result(const std::string &value) {
     ProxyServer server;
     if (kind == "proxy") server.scheme = "http";
     else if (kind == "https") server.scheme = "https";
-    else if (kind == "socks" || kind == "socks5") server.scheme = "socks5";
+    else if (kind == "socks" || kind == "socks5") server.scheme = "socks5";  // plain SOCKS is read as SOCKS5; SOCKS4 is skipped, never downgraded to
     else continue;
     auto colon = rest.rfind(':');
     if (colon == std::string::npos) continue;
     server.host = trim(rest.substr(0, colon));
-    try { server.port = std::stoi(trim(rest.substr(colon + 1))); } catch (...) { continue; }
+    const std::string port_text = trim(rest.substr(colon + 1));
+    // Only digits: "80abc" is not a port, and I will not guess what was meant.
+    if (port_text.empty() || port_text.size() > 5 || port_text.find_first_not_of("0123456789") != std::string::npos) continue;
+    server.port = std::stoi(port_text);
     if (server.valid()) out.push_back(server);
   }
   return out;
@@ -208,7 +213,10 @@ bool ProxyConfig::route(const Url &url, ProxyServer &out, std::string &reason) c
     }
     return true;
   }
-  auto result = run_pac(pac, url);
+  // A fail-closed configuration exists so this machine does not look names up itself: its PAC gets no DNS.
+  PacHost no_dns;
+  no_dns.dns = false;
+  auto result = run_pac(pac, url, 400000, fail_closed ? &no_dns : nullptr);
   if (!result.ok) {
     if (fail_closed) {
       reason = "fail-closed: PAC evaluation failed: " + result.error;
@@ -318,7 +326,7 @@ std::optional<ProxyConfig> ProxyConfig::from_json(const Json &json, std::string 
   return config;
 }
 
-PacResult run_pac(const std::string &script, const Url &url, int timeout_instructions) {
+PacResult run_pac(const std::string &script, const Url &url, int timeout_instructions, const PacHost *host) {
   PacResult result;
   if (script.size() > 256 * 1024) {
     result.error = "PAC script exceeds my size limit";
@@ -353,15 +361,23 @@ PacResult run_pac(const std::string &script, const Url &url, int timeout_instruc
       auto host = str_arg(args, 0);
       return js::Value(double(std::count(host.begin(), host.end(), '.')));
     });
+    // Name lookups go through one seam, so a script can be given a fixed answer (tests) or none at all.
+    auto lookup = [host](const std::string &name) -> std::string {
+      uint32_t literal = 0;
+      if (parse_ipv4(name, literal)) return name;  // an address needs no lookup
+      if (host && !host->dns) return {};
+      if (host && host->resolve) return host->resolve(name);
+      return resolve_a(name);
+    };
     global.properties["dnsResolve"] = runtime.make_native([&](js::Values &args) {
-      auto resolved = resolve_a(str_arg(args, 0));
+      auto resolved = lookup(str_arg(args, 0));
       return resolved.empty() ? js::Value::null() : js::Value(resolved);
     });
     global.properties["isResolvable"] = runtime.make_native([&](js::Values &args) {
-      return js::Value(!resolve_a(str_arg(args, 0)).empty());
+      return js::Value(!lookup(str_arg(args, 0)).empty());
     });
     global.properties["isInNet"] = runtime.make_native([&](js::Values &args) {
-      auto address = resolve_a(str_arg(args, 0));
+      auto address = lookup(str_arg(args, 0));
       uint32_t ip = 0, network = 0, mask = 0;
       if (address.empty() || !parse_ipv4(address, ip) ||
           !parse_ipv4(str_arg(args, 1), network) || !parse_ipv4(str_arg(args, 2), mask))
@@ -372,6 +388,116 @@ PacResult run_pac(const std::string &script, const Url &url, int timeout_instruc
       // I report loopback rather than enumerating adapters inside a PAC script.
       // A VPN extension supplies its own address through chrome.proxy if needed.
       return js::Value(std::string("127.0.0.1"));
+    });
+    // Time and date helpers. The clock is a seam so a test can fix "now"; "GMT" as the last argument means UTC.
+    auto broken_down = [host](bool gmt) {
+      double now = host && host->now_seconds ? host->now_seconds() : double(std::time(nullptr));
+      if (!gmt) now += 60.0 * (host && host->local_offset_minutes ? host->local_offset_minutes() : 0);
+      const int64_t days = int64_t(std::floor(now / 86400.0));
+      const int64_t secs = int64_t(now - double(days) * 86400.0);
+      struct Tm { int year, month, day, weekday, hour, minute, second; } tm{};
+      int64_t z = days + 719468;
+      const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+      const unsigned doe = unsigned(z - era * 146097);
+      const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+      const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+      const unsigned mp = (5 * doy + 2) / 153;
+      tm.day = int(doy - (153 * mp + 2) / 5 + 1);
+      tm.month = int(mp < 10 ? mp + 3 : mp - 9) - 1;  // 0 = January
+      tm.year = int(int64_t(yoe) + era * 400 + (tm.month < 2 ? 1 : 0));
+      tm.weekday = int(((days % 7) + 11) % 7);  // 0 = Sunday (1970-01-01 was a Thursday)
+      tm.hour = int(secs / 3600); tm.minute = int((secs % 3600) / 60); tm.second = int(secs % 60);
+      return tm;
+    };
+    auto month_index = [](const std::string &name) {
+      static const char *const names[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
+      std::string up;
+      for (char c : name) up.push_back(char(std::toupper((unsigned char)c)));
+      for (int i = 0; i < 12; ++i) if (up == names[i]) return i;
+      return -1;
+    };
+    auto weekday_index = [](const std::string &name) {
+      static const char *const names[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+      std::string up;
+      for (char c : name) up.push_back(char(std::toupper((unsigned char)c)));
+      for (int i = 0; i < 7; ++i) if (up == names[i]) return i;
+      return -1;
+    };
+    auto in_cyclic = [](int value, int from, int to) { return from <= to ? (value >= from && value <= to) : (value >= from || value <= to); };
+    global.properties["weekdayRange"] = runtime.make_native([&, broken_down, weekday_index, in_cyclic](js::Values &args) {
+      std::vector<std::string> a;
+      for (size_t i = 0; i < args.size(); ++i) a.push_back(args[i].to_string());
+      bool gmt = !a.empty() && a.back() == "GMT";
+      if (gmt) a.pop_back();
+      if (a.empty() || a.size() > 2) return js::Value(false);
+      const int first = weekday_index(a[0]), last = a.size() == 2 ? weekday_index(a[1]) : first;
+      if (first < 0 || last < 0) return js::Value(false);
+      return js::Value(in_cyclic(broken_down(gmt).weekday, first, last));
+    });
+    global.properties["timeRange"] = runtime.make_native([&, broken_down](js::Values &args) {
+      std::vector<double> n;
+      bool gmt = false;
+      for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i].type == js::Value::Type::String && args[i].to_string() == "GMT") { gmt = true; continue; }
+        n.push_back(args[i].to_number());
+      }
+      const auto tm = broken_down(gmt);
+      const int now_seconds = tm.hour * 3600 + tm.minute * 60 + tm.second;
+      int from = 0, to = 0;
+      switch (n.size()) {
+        case 1: from = int(n[0]) * 3600; to = from + 3599; break;
+        case 2: from = int(n[0]) * 3600; to = int(n[1]) * 3600 + 3599; break;
+        case 4: from = int(n[0]) * 3600 + int(n[1]) * 60; to = int(n[2]) * 3600 + int(n[3]) * 60 + 59; break;
+        case 6: from = int(n[0]) * 3600 + int(n[1]) * 60 + int(n[2]); to = int(n[3]) * 3600 + int(n[4]) * 60 + int(n[5]); break;
+        default: return js::Value(false);
+      }
+      return js::Value(from <= to ? (now_seconds >= from && now_seconds <= to) : (now_seconds >= from || now_seconds <= to));
+    });
+    global.properties["dateRange"] = runtime.make_native([&, broken_down, month_index, in_cyclic](js::Values &args) {
+      struct Part { char kind; int value; };  // d(ay), m(onth), y(ear)
+      std::vector<Part> parts;
+      bool gmt = false;
+      for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i].type == js::Value::Type::String) {
+          const std::string text = args[i].to_string();
+          if (text == "GMT") { gmt = true; continue; }
+          const int month = month_index(text);
+          if (month < 0) return js::Value(false);
+          parts.push_back({'m', month});
+        } else {
+          const int number = int(args[i].to_number());
+          parts.push_back({number >= 1000 ? 'y' : 'd', number});
+        }
+      }
+      const auto tm = broken_down(gmt);
+      const int n = int(parts.size());
+      if (n == 1) {
+        const Part &p = parts[0];
+        return js::Value(p.kind == 'd' ? tm.day == p.value : p.kind == 'm' ? tm.month == p.value : tm.year == p.value);
+      }
+      if (n == 2 && parts[0].kind == parts[1].kind) {
+        const char kind = parts[0].kind;
+        const int now_value = kind == 'd' ? tm.day : kind == 'm' ? tm.month : tm.year;
+        return js::Value(kind == 'y' ? (now_value >= parts[0].value && now_value <= parts[1].value)
+                                     : in_cyclic(now_value, parts[0].value, parts[1].value));
+      }
+      auto key = [&](const std::vector<Part> &p, int from, bool use_year, bool use_month, bool use_day, const decltype(tm) &when) {
+        (void)p; (void)from;
+        return (use_year ? when.year * 10000 : 0) + (use_month ? when.month * 100 : 0) + (use_day ? when.day : 0);
+      };
+      auto pick = [&](char kind, int from, int count) {
+        for (int i = from; i < from + count; ++i) if (parts[size_t(i)].kind == kind) return parts[size_t(i)].value;
+        return -1;
+      };
+      const int half = n / 2;
+      if (n == 4 || n == 6 || (n == 2)) {
+        const bool use_year = pick('y', 0, half) >= 0, use_month = pick('m', 0, half) >= 0, use_day = pick('d', 0, half) >= 0;
+        const int start = (use_year ? pick('y', 0, half) * 10000 : 0) + (use_month ? pick('m', 0, half) * 100 : 0) + (use_day ? pick('d', 0, half) : 0);
+        const int stop = (use_year ? pick('y', half, half) * 10000 : 0) + (use_month ? pick('m', half, half) * 100 : 0) + (use_day ? pick('d', half, half) : 0);
+        const int now_key = key(parts, 0, use_year, use_month, use_day, tm);
+        return js::Value(start <= stop ? (now_key >= start && now_key <= stop) : (!use_year && (now_key >= start || now_key <= stop)));
+      }
+      return js::Value(false);
     });
     global.properties["alert"] = runtime.make_native([&](js::Values &) { return js::Value(); });
     runtime.run(script);

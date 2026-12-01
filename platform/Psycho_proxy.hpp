@@ -2,6 +2,7 @@
 // My proxy configuration and routing policy. A VPN extension drives this through
 // the gated chrome.proxy API; it never reaches the network stack directly.
 #include "../engine/Psycho_base.hpp"
+#include <functional>
 
 namespace pv {
 
@@ -49,7 +50,18 @@ struct PacResult {
   std::string error;
   std::vector<ProxyServer> servers;
 };
-PacResult run_pac(const std::string &script, const Url &url, int timeout_instructions = 400000);
+// What a PAC script may learn about the world. Without a host, the script sees the system resolver and the
+// system clock. A resolver that is left empty turns DNS off: dnsResolve() answers null, isResolvable() false
+// and isInNet() false, so a script cannot make this machine look names up (which matters when a proxy exists
+// precisely so that this machine does not).
+struct PacHost {
+  std::function<std::string(const std::string &host)> resolve = {};
+  bool dns = true;
+  std::function<double()> now_seconds = {};          // seconds since the epoch, UTC
+  std::function<int()> local_offset_minutes = {};    // local time = UTC + offset
+};
+PacResult run_pac(const std::string &script, const Url &url, int timeout_instructions = 400000,
+                  const PacHost *host = nullptr);
 
 // I parse a PAC return value such as "PROXY host:port; DIRECT" into an ordered
 // list. An empty list means direct.

@@ -1,6 +1,7 @@
 // PsychoVault original source. My HTTPS policy and my filter list engine. Both are
 // plain code over URLs, so both are checked by my test suite without a network.
 #include "Psycho_security.hpp"
+#include <algorithm>
 
 namespace pv {
 namespace {
@@ -117,6 +118,10 @@ bool end_matches(const std::string &pattern, const std::string &host) {
 bool HttpsPolicy::record_header(const std::string &host, bool over_https,
                                 const std::string &value, int64_t now_ms) {
   if (!over_https || host.empty())
+    return false;
+  // RFC 6797 section 8.1.1: an IP address is not a host name, so a header received from one pins nothing.
+  if (host.find(':') != std::string::npos || host.front() == '[' ||
+      std::all_of(host.begin(), host.end(), [](unsigned char c) { return std::isdigit(c) || c == '.'; }))
     return false;
   auto parameters = lower(value);
   auto at = parameters.find("max-age");

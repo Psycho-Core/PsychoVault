@@ -16,10 +16,10 @@ ENGINE=["engine/Psycho_base.cpp","engine/Psycho_dom.cpp","engine/Psycho_css.cpp"
         "engine/Psycho_layout.cpp","engine/Psycho_page.cpp","engine/Psycho_regex.cpp","engine/Psycho_cookies.cpp",
         "engine/Psycho_storage.cpp","engine/Psycho_jpeg.cpp","engine/Psycho_svg.cpp","engine/Psycho_canvas.cpp",
         "engine/Psycho_media.cpp","engine/Psycho_mse.cpp","engine/Psycho_page_media.cpp",
-        "engine/Psycho_security.cpp","engine/Psycho_encoding.cpp"]
+        "engine/Psycho_security.cpp","engine/Psycho_encoding.cpp","engine/Psycho_headers.cpp"]
 PLATFORM=["platform/Psycho_host.cpp","platform/Psycho_network.cpp","platform/Psycho_profile.cpp",
           "platform/Psycho_proxy.cpp","platform/Psycho_extension.cpp","platform/Psycho_download.cpp",
-          "platform/Psycho_transport.cpp","platform/Psycho_dns.cpp","platform/Psycho_http_client.cpp","platform/Psycho_tls.cpp","platform/Psycho_vault.cpp",
+          "platform/Psycho_transport.cpp","platform/Psycho_dns.cpp","platform/Psycho_http_client.cpp","platform/Psycho_auth.cpp","platform/Psycho_net_errors.cpp","platform/Psycho_cache.cpp","platform/Psycho_redirect.cpp","platform/Psycho_own_fetch.cpp","platform/Psycho_tls.cpp","platform/Psycho_vault.cpp",
           "platform/Psycho_spell.cpp","platform/Psycho_sandbox.cpp"]
 # P1 of my master plan: my runtime (broker + typed IPC bus + broker-side tests).
 RUNTIME=["runtime/app/Psycho_instance.cpp","runtime/app/Psycho_instance_win32.cpp","runtime/ipc/Psycho_bus.cpp","runtime/broker/Psycho_broker.cpp","runtime/broker/Psycho_renderer_harness.cpp","runtime/broker/Psycho_renderer_process.cpp","runtime/broker/Psycho_renderer_farm.cpp","runtime/process/Psycho_process.cpp","runtime/process/Psycho_process_win32.cpp","runtime/process/Psycho_process_transport.cpp","runtime/renderer/Psycho_renderer_worker.cpp","runtime/renderer/Psycho_renderer_main.cpp","runtime/window/Psycho_window.cpp","runtime/window/Psycho_window_win32.cpp","runtime/surface/Psycho_surface.cpp","runtime/surface/Psycho_surface_win32.cpp","runtime/tabs/Psycho_tabs.cpp","runtime/content/Psycho_content.cpp","runtime/internal/Psycho_internal.cpp","runtime/bridge/Psycho_bridge.cpp","runtime/apphost/Psycho_apphost.cpp","runtime/services/Psycho_services.cpp","runtime/keys/Psycho_keys.cpp","runtime/ime/Psycho_ime.cpp","runtime/focus/Psycho_focus.cpp","runtime/downloads/Psycho_downloads.cpp","runtime/permissions/Psycho_permissions.cpp","runtime/private/Psycho_private.cpp","runtime/diagnostics/Psycho_diagnostics.cpp","runtime/diagnostics/Psycho_diagnostics_page.cpp","runtime/crash/Psycho_crash.cpp","runtime/logging/Psycho_logging.cpp","runtime/commandline/Psycho_commandline.cpp","runtime/settings/Psycho_settings.cpp","runtime/vault/Psycho_vault_service.cpp"]
@@ -54,7 +54,7 @@ def msvc_env():
     if not shutil.which("cl",path=env.get("PATH")):raise RuntimeError("cl still not found after VsDevCmd")
     return env
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument("--compiler",choices=["auto","msvc","gcc"],default="auto");ap.add_argument("--outdir",default="build");ap.add_argument("--sanitizers",action="store_true");ap.add_argument("--target",choices=["all","engine","tests","conformance"],default="all",help="build one target, so a measurement job does not compile the shell as well");args=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument("--compiler",choices=["auto","msvc","gcc"],default="auto");ap.add_argument("--outdir",default="build");ap.add_argument("--sanitizers",action="store_true");ap.add_argument("--target",choices=["all","engine","tests","conformance","net"],default="all",help="build one target, so a measurement job does not compile the shell as well");args=ap.parse_args()
     out=(ROOT/args.outdir).resolve();out.mkdir(parents=True,exist_ok=True)
     # My spelling vocabulary ships inside the exe: this header embeds the words
     # file as one raw string, so a portable build has no loose assets.
@@ -135,6 +135,9 @@ def main():
     winlibs=["kernel32","user32","gdi32","d2d1","dwrite","advapi32","userenv","bcrypt","winhttp","shell32","ole32","dwmapi","ws2_32","crypt32","secur32","avrt","comdlg32"]
     if args.target in ("all","engine"):
         target("pv-engine",ENGINE+["tools/Psycho_engine_cli.cpp"],winlibs if windows else [])
+    # My network stack as a command: DNS policy, sockets, TLS, HTTP client, redirects, decoding.
+    if args.target in ("all","net"):
+        target("pv-net",ENGINE+PLATFORM+["tools/Psycho_net_cli.cpp"],winlibs if windows else [])
     if args.target in ("all","tests"):
         target("pv-tests",ENGINE+PLATFORM+RUNTIME+RUNTIME_TESTS+["tests/Psycho_test_main.cpp"],winlibs if windows else [])
     # The conformance runner is its own small target: my parser and interpreter plus

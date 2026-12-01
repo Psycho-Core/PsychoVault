@@ -18,6 +18,7 @@ struct CommandLineOptions {
   bool smoke = false;
   bool smoke_tabs = false; // test-only: exercise the tab and history models, no network
   bool smoke_services = false; // test-only: exercise broker services and crash recovery
+  bool own_net = false;   // send direct requests through my own network stack instead of WinHTTP
   bool no_chrome = false; // draw the page alone, without the engine-rendered browser frame
   bool chrome = false; // S081: draw the browser frame as an engine-rendered page
   bool smoke_settings = false; // test-only: press a settings switch and check the profile changed

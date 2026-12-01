@@ -11,6 +11,11 @@
 #include "../engine/Psycho_encoding.hpp"
 #include "../platform/Psycho_dns.hpp"
 #include "../platform/Psycho_http_client.hpp"
+#include "../platform/Psycho_redirect.hpp"
+#include "../platform/Psycho_net_errors.hpp"
+#include "../engine/Psycho_headers.hpp"
+#include "../platform/Psycho_cache.hpp"
+#include <deque>
 #include "../platform/Psycho_vault.hpp"
 #include "../platform/Psycho_spell.hpp"
 #include "Psycho_image_fixtures.hpp"
@@ -497,13 +502,16 @@ static const char *const kVec_dyn_plain = "64656c74612072657475726e2066756e63746
 struct ScriptedStream : Stream {
   std::vector<std::string> replies;  // one per request
   std::string inbox;
-  std::string written;
+  std::string written, log;
+  std::string *sink = nullptr;  // where the request bytes also go, so a test can read them after the stream is gone
   size_t served = 0;
   bool dead = false;
   uint64_t *clock = nullptr;
   uint64_t cost_per_read = 0;
   bool write_all(const uint8_t *data, size_t size, std::string &) override {
     written.append(reinterpret_cast<const char *>(data), size);
+    log.append(reinterpret_cast<const char *>(data), size);
+    if (sink) sink->append(reinterpret_cast<const char *>(data), size);
     if (written.find("\r\n\r\n") != std::string::npos && served < replies.size()) {
       inbox += replies[served++];
       written.clear();
@@ -3183,6 +3191,785 @@ int main() {
       auto none = client.fetch(get);
       CHECK(!none.ok && none.error_code == "net.connect");
     }
+  }
+  // ---- P4/S109: proxy routing, bypass rules, PAC helpers, PAC result parsing, fail-closed.
+  {
+    auto u = [](const char *text) { return *parse_url(text); };
+    // PAC result parsing.
+    auto servers = parse_pac_result("PROXY a.test:8080; HTTPS b.test:443; SOCKS5 c.test:1080 ; socks d.test:9; DIRECT");
+    CHECK(servers.size() == 5 && servers[0].scheme == "http" && servers[0].host == "a.test" && servers[0].port == 8080 && servers[1].scheme == "https" &&
+          servers[2].scheme == "socks5" && servers[3].scheme == "socks5" && servers[4].empty());
+    CHECK(parse_pac_result("SOCKS4 old.test:1080").empty());                    // never silently upgraded to something it is not
+    CHECK(parse_pac_result("PROXY nohost").empty() && parse_pac_result("PROXY a.test:80abc").empty() && parse_pac_result("PROXY a.test:99999").empty() &&
+          parse_pac_result("PROXY a.test:0").empty() && parse_pac_result("BOGUS a.test:80").empty() && parse_pac_result("").empty() && parse_pac_result(";;;").empty());
+    CHECK(parse_pac_result("proxy a.test:80;PROXY b.test:81")[1].host == "b.test" && parse_pac_result("PROXY [::1]:3128")[0].host == "[::1]");
+    // PAC scripts with a fixed clock and no real DNS.
+    PacHost host;
+    host.now_seconds = [] { return double(1796225445); };   // Wed 2 Dec 2026 15:30:45 UTC
+    host.resolve = [](const std::string &name) -> std::string { return name == "intranet.test" ? "10.1.2.3" : name == "nowhere.test" ? "" : "93.184.216.34"; };
+    auto pac = [&](const char *body, const char *url = "http://www.example.com/") {
+      PacResult r = run_pac(std::string("function FindProxyForURL(url, host) { ") + body + " }", u(url), 400000, &host);
+      return r.ok ? r.raw : "ERR:" + r.error;
+    };
+    CHECK(pac("return isPlainHostName(host) ? 'PROXY plain:1' : 'DIRECT';", "http://box/") == "PROXY plain:1" && pac("return isPlainHostName(host) ? 'PROXY plain:1' : 'DIRECT';") == "DIRECT");
+    CHECK(pac("return dnsDomainIs(host, '.example.com') ? 'A' : 'B';") == "A" && pac("return dnsDomainIs(host, '.example.org') ? 'A' : 'B';") == "B");
+    CHECK(pac("return localHostOrDomainIs(host, 'www.example.com') ? 'A' : 'B';") == "A" && pac("return localHostOrDomainIs(host, 'www') ? 'A' : 'B';", "http://www/") == "A" && pac("return localHostOrDomainIs(host, 'www.example.com') ? 'A' : 'B';", "http://www.other.com/") == "B" &&
+          pac("return localHostOrDomainIs(host, 'www.example.com') ? 'A' : 'B';", "http://www/") == "A");
+    CHECK(pac("return shExpMatch(url, '*/ads/*') ? 'A' : 'B';", "http://x.test/ads/b.js") == "A" && pac("return shExpMatch(host, '*.example.?om') ? 'A' : 'B';") == "A");
+    CHECK(pac("return String(dnsDomainLevels(host));") == "2" && pac("return String(dnsDomainLevels(host));", "http://box/") == "0");
+    CHECK(pac("return dnsResolve('intranet.test');") == "10.1.2.3" && pac("return String(dnsResolve('nowhere.test'));") == "null" && pac("return isResolvable('intranet.test') ? 'Y' : 'N';") == "Y" &&
+          pac("return isResolvable('nowhere.test') ? 'Y' : 'N';") == "N");
+    CHECK(pac("return isInNet('intranet.test', '10.1.0.0', '255.255.0.0') ? 'IN' : 'OUT';") == "IN" && pac("return isInNet('intranet.test', '192.168.0.0', '255.255.0.0') ? 'IN' : 'OUT';") == "OUT" &&
+          pac("return isInNet('10.9.9.9', '10.0.0.0', '255.0.0.0') ? 'IN' : 'OUT';") == "IN");
+    // Date and time helpers, with "now" fixed at Wednesday 2 December 2026, 15:30:45 UTC.
+    CHECK(pac("return weekdayRange('MON', 'FRI') ? 'Y' : 'N';") == "Y" && pac("return weekdayRange('SAT', 'SUN') ? 'Y' : 'N';") == "N" && pac("return weekdayRange('WED') ? 'Y' : 'N';") == "Y" &&
+          pac("return weekdayRange('FRI', 'TUE') ? 'Y' : 'N';") == "N" && pac("return weekdayRange('SAT', 'WED') ? 'Y' : 'N';") == "Y" && pac("return weekdayRange('TUE', 'THU') ? 'Y' : 'N';") == "Y" && pac("return weekdayRange('THU', 'FRI') ? 'Y' : 'N';") == "N" && pac("return weekdayRange('WED', 'GMT') ? 'Y' : 'N';") == "Y" && pac("return weekdayRange('NOPE') ? 'Y' : 'N';") == "N");
+    CHECK(pac("return timeRange(15) ? 'Y' : 'N';") == "Y" && pac("return timeRange(16) ? 'Y' : 'N';") == "N" && pac("return timeRange(9, 17) ? 'Y' : 'N';") == "Y" && pac("return timeRange(22, 6) ? 'Y' : 'N';") == "N" &&
+          pac("return timeRange(15, 30, 15, 31) ? 'Y' : 'N';") == "Y" && pac("return timeRange(15, 31, 16, 0) ? 'Y' : 'N';") == "N" && pac("return timeRange(15, 30, 45, 15, 30, 45) ? 'Y' : 'N';") == "Y" &&
+          pac("return timeRange(15, 30, 46, 15, 30, 59) ? 'Y' : 'N';") == "N" && pac("return timeRange(0, 23, 'GMT') ? 'Y' : 'N';") == "Y" && pac("return timeRange(1, 2, 3) ? 'Y' : 'N';") == "N");
+    CHECK(pac("return dateRange(2) ? 'Y' : 'N';") == "Y" && pac("return dateRange(3) ? 'Y' : 'N';") == "N" && pac("return dateRange('DEC') ? 'Y' : 'N';") == "Y" && pac("return dateRange(2026) ? 'Y' : 'N';") == "Y" &&
+          pac("return dateRange(2025) ? 'Y' : 'N';") == "N" && pac("return dateRange(1, 5) ? 'Y' : 'N';") == "Y" && pac("return dateRange(5, 9) ? 'Y' : 'N';") == "N" &&
+          pac("return dateRange('NOV', 'JAN') ? 'Y' : 'N';") == "Y" && pac("return dateRange('JAN', 'JUN') ? 'Y' : 'N';") == "N" && pac("return dateRange(2025, 2027) ? 'Y' : 'N';") == "Y");
+    CHECK(pac("return dateRange(1, 'DEC', 15, 'DEC') ? 'Y' : 'N';") == "Y" && pac("return dateRange(3, 'DEC', 15, 'DEC') ? 'Y' : 'N';") == "N" &&
+          pac("return dateRange('DEC', 2026, 'FEB', 2027) ? 'Y' : 'N';") == "Y" && pac("return dateRange('JAN', 2026, 'NOV', 2026) ? 'Y' : 'N';") == "N" &&
+          pac("return dateRange(1, 'DEC', 2026, 31, 'DEC', 2026) ? 'Y' : 'N';") == "Y" && pac("return dateRange(3, 'DEC', 2026, 31, 'DEC', 2026) ? 'Y' : 'N';") == "N" && pac("return dateRange(20, 'DEC', 31, 'JAN') ? 'Y' : 'N';") == "N" &&
+          pac("return dateRange(20, 'NOV', 10, 'JAN') ? 'Y' : 'N';") == "Y");
+    host.local_offset_minutes = [] { return 9 * 60; };                // local time is UTC+9: 00:30:45 the next day (Thursday the 3rd)
+    CHECK(pac("return weekdayRange('THU') ? 'Y' : 'N';") == "Y" && pac("return weekdayRange('WED', 'GMT') ? 'Y' : 'N';") == "Y" && pac("return timeRange(0) ? 'Y' : 'N';") == "Y" && pac("return dateRange(3) ? 'Y' : 'N';") == "Y");
+    host.local_offset_minutes = nullptr;
+    // DNS off (what a fail-closed configuration gets): a script cannot make this machine look names up.
+    PacHost dark;
+    dark.dns = false;
+    int dark_lookups = 0;
+    dark.resolve = [&](const std::string &) -> std::string { ++dark_lookups; return "1.2.3.4"; };
+    auto dark_pac = [&](const char *body) {
+      PacResult r = run_pac(std::string("function FindProxyForURL(url, host) { ") + body + " }", u("http://www.example.com/"), 400000, &dark);
+      return r.ok ? r.raw : "ERR:" + r.error;
+    };
+    CHECK(dark_pac("return String(dnsResolve('example.org'));") == "null" && dark_pac("return isResolvable('example.org') ? 'Y' : 'N';") == "N" &&
+          dark_pac("return isInNet('example.org', '0.0.0.0', '0.0.0.0') ? 'IN' : 'OUT';") == "OUT" && dark_lookups == 0);
+    CHECK(dark_pac("return dnsResolve('10.0.0.5');") == "10.0.0.5" && dark_pac("return isInNet('10.0.0.5', '10.0.0.0', '255.0.0.0') ? 'IN' : 'OUT';") == "IN");   // a literal address needs no lookup
+    // Bounds and failures.
+    CHECK(pac("while (true) {}").rfind("ERR:", 0) == 0);                          // a runaway script is stopped, not waited for
+    CHECK(pac("return 1 +;").rfind("ERR:", 0) == 0 && pac("throw 'boom';").find("ERR:") == 0);
+    CHECK(run_pac("var x = 1;", u("http://a.test/"), 400000, &host).error.find("FindProxyForURL") != std::string::npos);
+    CHECK(!run_pac(std::string(300 * 1024, ' '), u("http://a.test/"), 400000, &host).ok);
+  }
+  // ---- P4/S109 (continued): fixed-server routing, bypass lists, fail-closed, configuration validation.
+  {
+    auto u = [](const char *text) { return *parse_url(text); };
+    ProxyServer proxy_a{"http", "proxy-a.test", 8080}, proxy_b{"socks5", "proxy-b.test", 1080}, proxy_c{"https", "proxy-c.test", 443};
+    auto server_ok = [](const char *scheme, const char *host, int port) { ProxyServer s; s.scheme = scheme; s.host = host; s.port = port; return s.valid(); };
+    CHECK(proxy_a.valid() && proxy_b.valid() && proxy_c.valid() && !server_ok("ftp", "x.test", 21) && !server_ok("http", "x.test", 0) && !server_ok("http", "x.test", 70000) &&
+          !server_ok("http", "bad host", 80) && !server_ok("http", "", 80) && !server_ok("http", "a/b", 80));
+    ProxyConfig config;
+    ProxyServer chosen;
+    std::string reason;
+    CHECK(config.route(u("https://example.com/"), chosen, reason) && chosen.empty() && !config.active());                       // direct
+    config.mode = ProxyConfig::Mode::FixedServers;
+    config.single = proxy_a;
+    CHECK(config.route(u("https://example.com/"), chosen, reason) && chosen.host == "proxy-a.test" && config.active());
+    config.single = {};
+    config.http = proxy_a; config.https = proxy_b; config.fallback = proxy_c;
+    CHECK(config.route(u("http://example.com/"), chosen, reason) && chosen.host == "proxy-a.test");
+    CHECK(config.route(u("https://example.com/"), chosen, reason) && chosen.host == "proxy-b.test");
+    config.https = {};
+    CHECK(config.route(u("https://example.com/"), chosen, reason) && chosen.host == "proxy-c.test");                                // the fallback
+    // Bypass rules.
+    config.single = proxy_a;
+    config.bypass = {"<local>", ".corp.test", "*.lan", "10.0.0.0/8", "exact.test", "192.168.1.5"};
+    for (const char *bypassed : {"http://intranet/", "http://app.corp.test/", "http://corp.test/", "http://printer.lan/", "http://10.4.5.6/", "http://exact.test/", "http://192.168.1.5/",
+                                 "http://localhost/", "http://127.0.0.1/", "http://[::1]/"}) {
+      CHECK(config.route(u(bypassed), chosen, reason) && chosen.empty());
+    }
+    for (const char *proxied : {"http://example.com/", "http://notcorp.test/", "http://11.0.0.1/", "http://sub.exact.test/", "http://192.168.1.6/", "http://a.corp.test.evil.com/"}) {
+      CHECK(config.route(u(proxied), chosen, reason) && chosen.host == "proxy-a.test");
+    }
+    config.bypass = {"10.0.0.0/33", "bad/rule", "10.0.0.0/-1"};
+    CHECK(config.route(u("http://10.1.1.1/"), chosen, reason) && chosen.host == "proxy-a.test");                                      // malformed rules match nothing
+    // Fail-closed: a proxy that cannot be used must not become a direct connection.
+    ProxyConfig vpn;
+    vpn.mode = ProxyConfig::Mode::FixedServers;
+    vpn.fail_closed = true;
+    vpn.single = ProxyServer{"http", "", 0};
+    vpn.fallback = ProxyServer{"socks5", "vpn.test", 1080};
+    CHECK(vpn.route(u("https://example.com/"), chosen, reason) && chosen.host == "vpn.test");
+    vpn.fallback = {};
+    CHECK(!vpn.route(u("https://example.com/"), chosen, reason) && reason.find("fail-closed") != std::string::npos && chosen.empty());
+    vpn.fail_closed = false;
+    CHECK(vpn.route(u("https://example.com/"), chosen, reason) && chosen.empty());                                                    // not fail-closed: direct
+    ProxyConfig pac_vpn;
+    pac_vpn.mode = ProxyConfig::Mode::PacScript;
+    pac_vpn.fail_closed = true;
+    pac_vpn.pac = "function FindProxyForURL(u, h) { return 'PROXY pac.test:3128'; }";
+    CHECK(pac_vpn.route(u("https://example.com/"), chosen, reason) && chosen.host == "pac.test" && chosen.port == 3128);
+    pac_vpn.pac = "function FindProxyForURL(u, h) { return 'DIRECT'; }";
+    CHECK(pac_vpn.route(u("https://example.com/"), chosen, reason) && chosen.empty());
+    pac_vpn.pac = "function FindProxyForURL(u, h) { return 'SOCKS4 only.test:1'; }";
+    CHECK(!pac_vpn.route(u("https://example.com/"), chosen, reason) && reason.find("fail-closed") != std::string::npos);        // nothing usable: stop
+    pac_vpn.pac = "syntax error here";
+    CHECK(!pac_vpn.route(u("https://example.com/"), chosen, reason) && reason.find("PAC evaluation failed") != std::string::npos);
+    pac_vpn.pac = "";
+    CHECK(!pac_vpn.route(u("https://example.com/"), chosen, reason));
+    pac_vpn.fail_closed = false;
+    CHECK(pac_vpn.route(u("https://example.com/"), chosen, reason) && chosen.empty());
+    // A PAC under a fail-closed configuration gets no DNS, so it cannot make this machine look a name up.
+    pac_vpn.fail_closed = true;
+    pac_vpn.pac = "function FindProxyForURL(u, h) { return isResolvable('example.invalid') ? 'DIRECT' : 'PROXY dark.test:1'; }";
+    CHECK(pac_vpn.route(u("https://example.com/"), chosen, reason) && chosen.host == "dark.test");
+    // Configuration from JSON.
+    std::string error;
+    auto good = ProxyConfig::from_json(*Json::parse(R"({"mode":"fixed_servers","singleProxy":{"scheme":"socks5","host":"p.test","port":1080},"bypassList":["<local>"],"failClosed":true})"), error);
+    CHECK(good && good->mode == ProxyConfig::Mode::FixedServers && good->single.host == "p.test" && good->fail_closed && good->bypass.size() == 1);
+    CHECK(!ProxyConfig::from_json(*Json::parse(R"({"mode":"carrier-pigeon"})"), error) && error.find("unsupported") != std::string::npos);
+    CHECK(!ProxyConfig::from_json(*Json::parse(R"({"mode":"fixed_servers"})"), error) && error.find("at least one") != std::string::npos);
+    CHECK(!ProxyConfig::from_json(*Json::parse(R"({"mode":"fixed_servers","singleProxy":{"scheme":"ftp","host":"p.test","port":21}})"), error) && error.find("invalid proxy server") != std::string::npos);
+    CHECK(!ProxyConfig::from_json(*Json::parse(R"({"mode":"pac_script"})"), error) && error.find("needs a script") != std::string::npos);
+    CHECK(!ProxyConfig::from_json(Json("not an object"), error));
+    Json round = good->to_json();
+    auto again = ProxyConfig::from_json(round, error);
+    CHECK(again && again->single.host == "p.test" && again->fail_closed && again->mode_name() == "fixed_servers");
+  }
+  // ---- P4/S107: the HTTP cache (RFC 9111, private cache).
+  {
+    auto u = [](const char *text) { return *parse_url(text); };
+    CHECK(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT") == 784111777 && parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT") == 784111777 &&
+          parse_http_date("Sun Nov  6 08:49:37 1994") == 784111777);
+    CHECK(parse_http_date("") == -1 && parse_http_date("yesterday") == -1 && parse_http_date("Sun, 32 Nov 1994 08:49:37 GMT") == -1 && parse_http_date("Sun, 06 Nov 1994 25:00:00 GMT") == -1);
+    const double T = 1000000000.0;   // an arbitrary "now"; the Date headers below are relative to it via helper
+    auto date = [](double seconds) {
+      const long long days = (long long)(seconds / 86400);
+      const double secs = seconds - days * 86400.0;
+      // civil-from-days for a test helper
+      long long z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
+      unsigned doe = unsigned(z - era * 146097), yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+      long long y = (long long)yoe + era * 400;
+      unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153, d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+      y += m <= 2;
+      static const char *mn[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+      char buffer[64];
+      std::snprintf(buffer, sizeof buffer, "Mon, %02u %s %lld %02d:%02d:%02d GMT", d, mn[m - 1], y, int(secs / 3600), int(std::fmod(secs, 3600) / 60), int(std::fmod(secs, 60)));
+      return std::string(buffer);
+    };
+    CHECK(parse_http_date(date(T)) == T);
+    auto request = [&](const char *url, HeaderList headers = {}, const char *partition = "top.test") {
+      CacheRequest r; r.url = u(url); r.headers = std::move(headers); r.partition = partition; return r;
+    };
+    auto response = [&](int status, HeaderList headers, const std::string &body = "body") {
+      HttpResponse r; r.status = status; r.reason = "X"; r.headers = std::move(headers); r.body = body; return r;
+    };
+    {  // Freshness by max-age, then staleness with and without a validator.
+      HttpCache cache;
+      CHECK(cache.store(request("https://a.test/x"), response(200, {{"Cache-Control", "max-age=60"}, {"Date", date(T)}, {"ETag", "\"v1\""}}), T, T));
+      auto hit = cache.lookup(request("https://a.test/x"), T + 30);
+      CHECK(hit.decision == CacheDecision::Fresh && hit.entry.body == "body" && hit.age_seconds == 30 && hit.lifetime_seconds == 60);
+      auto stale = cache.lookup(request("https://a.test/x"), T + 61);
+      CHECK(stale.decision == CacheDecision::Revalidate && stale.conditional.size() == 1 && stale.conditional[0].first == "If-None-Match" && stale.conditional[0].second == "\"v1\"");
+      CHECK(cache.store(request("https://a.test/novalidator"), response(200, {{"Cache-Control", "max-age=10"}, {"Date", date(T)}}), T, T));
+      CHECK(cache.lookup(request("https://a.test/novalidator"), T + 11).decision == CacheDecision::Miss);
+      CHECK(cache.lookup(request("https://a.test/never-stored"), T).decision == CacheDecision::Miss);
+      CHECK(cache.lookup(request("https://a.test/x"), T + 1).decision == CacheDecision::Fresh);
+      CHECK(cache.lookup(request("https://a.test/x", {}, "other.test"), T + 1).decision == CacheDecision::Miss);   // another top-level site: another cache
+    }
+    {  // What is never stored, and what is stored but always revalidated.
+      HttpCache cache;
+      CHECK(!cache.store(request("https://a.test/1"), response(200, {{"Cache-Control", "no-store"}, {"ETag", "x"}}), T, T));
+      CHECK(!cache.store(request("https://a.test/2", {{"Cache-Control", "no-store"}}), response(200, {{"Cache-Control", "max-age=60"}}), T, T));
+      CHECK(!cache.store(request("https://a.test/3"), response(200, {{"Cache-Control", "max-age=60"}, {"Vary", "*"}}), T, T));
+      CHECK(!cache.store(request("https://a.test/4"), response(500, {{"Cache-Control", "max-age=60"}}), T, T));
+      CHECK(!cache.store(request("https://a.test/5"), response(206, {{"Cache-Control", "max-age=60"}}), T, T));
+      CHECK(!cache.store(request("https://a.test/6"), response(200, {}), T, T));                                      // nothing to reuse it by
+      CacheRequest post = request("https://a.test/7"); post.method = "POST";
+      CHECK(!cache.store(post, response(200, {{"Cache-Control", "max-age=60"}}), T, T));
+      CHECK(cache.store(request("https://a.test/8"), response(200, {{"Cache-Control", "no-cache"}, {"ETag", "e"}}), T, T) &&
+            cache.lookup(request("https://a.test/8"), T + 1).decision == CacheDecision::Revalidate);
+      CHECK(cache.store(request("https://a.test/9"), response(200, {{"Cache-Control", "private, max-age=60"}}), T, T) && cache.lookup(request("https://a.test/9"), T + 1).decision == CacheDecision::Fresh);
+      CHECK(!cache.store(request("https://a.test/10"), response(302, {}), T, T) && cache.store(request("https://a.test/10"), response(302, {{"Cache-Control", "max-age=60"}}), T, T));
+      CHECK(cache.store(request("https://a.test/11"), response(404, {{"Cache-Control", "max-age=60"}}), T, T) && cache.store(request("https://a.test/12"), response(301, {{"Cache-Control", "max-age=60"}}), T, T));
+    }
+    {  // Expires, an invalid Expires, and heuristic freshness from Last-Modified.
+      HttpCache cache;
+      cache.store(request("https://a.test/e"), response(200, {{"Date", date(T)}, {"Expires", date(T + 100)}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/e"), T + 99).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/e"), T + 101).decision == CacheDecision::Miss);
+      cache.store(request("https://a.test/bad"), response(200, {{"Date", date(T)}, {"Expires", "0"}, {"ETag", "e"}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/bad"), T + 1).decision == CacheDecision::Revalidate);   // "0" means already expired
+      cache.store(request("https://a.test/maxwins"), response(200, {{"Date", date(T)}, {"Expires", date(T + 1000)}, {"Cache-Control", "max-age=5"}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/maxwins"), T + 6).decision == CacheDecision::Miss);        // max-age beats Expires
+      cache.store(request("https://a.test/h2"), response(200, {{"Date", date(T)}, {"Last-Modified", date(T - 2 * 86400.0)}}), T, T);   // 10% of 2 days = 4.8 h
+      CHECK(cache.lookup(request("https://a.test/h2"), T + 4.7 * 3600).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/h2"), T + 4.9 * 3600).decision == CacheDecision::Revalidate);
+      cache.store(request("https://a.test/h100"), response(200, {{"Date", date(T)}, {"Last-Modified", date(T - 100 * 86400.0)}}), T, T);  // capped at a day
+      CHECK(cache.lookup(request("https://a.test/h100"), T + 86000).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/h100"), T + 87000).decision == CacheDecision::Revalidate);
+      cache.store(request("https://a.test/age"), response(200, {{"Date", date(T)}, {"Cache-Control", "max-age=60"}, {"Age", "50"}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/age"), T + 5).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/age"), T + 11).decision == CacheDecision::Miss);
+    }
+    {  // Vary keeps one answer per combination.
+      HttpCache cache;
+      cache.store(request("https://a.test/v", {{"Accept-Language", "en"}}), response(200, {{"Cache-Control", "max-age=60"}, {"Vary", "Accept-Language"}}, "english"), T, T);
+      cache.store(request("https://a.test/v", {{"Accept-Language", "de"}}), response(200, {{"Cache-Control", "max-age=60"}, {"Vary", "Accept-Language"}}, "deutsch"), T, T);
+      CHECK(cache.entries() == 2);
+      CHECK(cache.lookup(request("https://a.test/v", {{"Accept-Language", "de"}}), T + 1).entry.body == "deutsch" && cache.lookup(request("https://a.test/v", {{"Accept-Language", "en"}}), T + 1).entry.body == "english");
+      CHECK(cache.lookup(request("https://a.test/v", {{"Accept-Language", "fr"}}), T + 1).decision == CacheDecision::Miss && cache.lookup(request("https://a.test/v"), T + 1).decision == CacheDecision::Miss);
+      cache.store(request("https://a.test/v", {{"Accept-Language", "en"}}), response(200, {{"Cache-Control", "max-age=60"}, {"Vary", "accept-language"}}, "english v2"), T, T);
+      CHECK(cache.entries() == 2 && cache.lookup(request("https://a.test/v", {{"accept-language", "en"}}), T + 1).entry.body == "english v2");
+    }
+    {  // Request directives, stale-while-revalidate, must-revalidate.
+      HttpCache cache;
+      cache.store(request("https://a.test/d"), response(200, {{"Date", date(T)}, {"Cache-Control", "max-age=100"}, {"ETag", "e"}}), T, T);
+      auto at = [&](HeaderList headers, double now) { return cache.lookup(request("https://a.test/d", std::move(headers)), now).decision; };
+      CHECK(at({}, T + 50) == CacheDecision::Fresh && at({{"Cache-Control", "max-age=10"}}, T + 50) == CacheDecision::Revalidate && at({{"Cache-Control", "max-age=60"}}, T + 50) == CacheDecision::Fresh);
+      CHECK(at({{"Cache-Control", "no-cache"}}, T + 50) == CacheDecision::Revalidate && at({{"Pragma", "no-cache"}}, T + 50) == CacheDecision::Revalidate);
+      CHECK(at({{"Cache-Control", "min-fresh=60"}}, T + 50) == CacheDecision::Revalidate && at({{"Cache-Control", "min-fresh=20"}}, T + 50) == CacheDecision::Fresh);
+      CHECK(at({{"Cache-Control", "max-stale=30"}}, T + 120) == CacheDecision::Fresh && at({{"Cache-Control", "max-stale=10"}}, T + 120) == CacheDecision::Revalidate && at({{"Cache-Control", "max-stale"}}, T + 5000) == CacheDecision::Fresh);
+      CHECK(at({{"Cache-Control", "no-store"}}, T + 50) == CacheDecision::Miss);
+      cache.store(request("https://a.test/mr"), response(200, {{"Date", date(T)}, {"Cache-Control", "max-age=10, must-revalidate"}, {"ETag", "e"}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/mr", {{"Cache-Control", "max-stale"}}), T + 60).decision == CacheDecision::Revalidate);   // max-stale cannot override it
+      cache.store(request("https://a.test/swr"), response(200, {{"Date", date(T)}, {"Cache-Control", "max-age=10, stale-while-revalidate=30"}, {"ETag", "e"}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/swr"), T + 20).decision == CacheDecision::ServeStaleRevalidate && cache.lookup(request("https://a.test/swr"), T + 50).decision == CacheDecision::Revalidate);
+      CHECK(cache.lookup(request("https://a.test/swr"), T + 5).decision == CacheDecision::Fresh);
+    }
+    {  // Revalidation: a 304 refreshes the stored answer; a mismatched strong validator does not.
+      HttpCache cache;
+      cache.store(request("https://a.test/r"), response(200, {{"Date", date(T)}, {"Cache-Control", "max-age=10"}, {"ETag", "\"a\""}, {"Content-Type", "text/plain"}, {"Content-Length", "4"}}, "data"), T, T);
+      CHECK(cache.lookup(request("https://a.test/r"), T + 20).decision == CacheDecision::Revalidate);
+      HttpResponse merged;
+      CHECK(cache.refresh(request("https://a.test/r"), response(304, {{"Date", date(T + 20)}, {"Cache-Control", "max-age=100"}, {"ETag", "\"a\""}}), T + 20, T + 20, merged));
+      CHECK(merged.status == 200 && merged.body == "data" && merged.bytes.size() == 4);
+      std::string content_type;
+      for (const auto &h : merged.headers) if (h.first == "Content-Type") content_type = h.second;
+      CHECK(content_type == "text/plain");
+      CHECK(cache.lookup(request("https://a.test/r"), T + 60).decision == CacheDecision::Fresh);                // the new max-age=100 applies
+      CHECK(!cache.refresh(request("https://a.test/r"), response(304, {{"ETag", "\"b\""}}), T + 70, T + 70, merged));
+      CHECK(!cache.refresh(request("https://a.test/r"), response(200, {}), T, T, merged) && !cache.refresh(request("https://a.test/none"), response(304, {}), T, T, merged));
+    }
+    {  // Unsafe methods invalidate; only the same origin may be flushed through Location headers.
+      HttpCache cache;
+      for (const char *url : {"https://a.test/item", "https://a.test/list", "https://other.test/list", "https://a.test/keep"})
+        cache.store(request(url), response(200, {{"Cache-Control", "max-age=60"}}), T, T);
+      CacheRequest post = request("https://a.test/item"); post.method = "POST";
+      cache.invalidate_after(post, response(500, {{"Location", "/list"}}));
+      CHECK(cache.entries() == 4);                                                                           // a failure invalidates nothing
+      cache.invalidate_after(post, response(201, {{"Location", "/list"}, {"Content-Location", "https://other.test/list"}}));
+      CHECK(cache.entries() == 2 && cache.lookup(request("https://a.test/keep"), T + 1).decision == CacheDecision::Fresh && cache.lookup(request("https://other.test/list"), T + 1).decision == CacheDecision::Fresh);
+      CacheRequest get = request("https://a.test/keep");
+      cache.invalidate_after(get, response(200, {}));
+      CHECK(cache.lookup(request("https://a.test/keep"), T + 1).decision == CacheDecision::Fresh);          // a GET invalidates nothing
+    }
+    {  // Size limits and least-recently-used eviction; persistence.
+      HttpCache::Limits tiny; tiny.memory_bytes = 4000; tiny.max_entry_fraction = 0.5;
+      HttpCache cache(tiny);
+      CHECK(!cache.store(request("https://a.test/huge"), response(200, {{"Cache-Control", "max-age=60"}}, std::string(3000, 'x')), T, T));   // over half the cache
+      cache.store(request("https://a.test/1"), response(200, {{"Cache-Control", "max-age=600"}}, std::string(1200, 'a')), T, T);
+      cache.store(request("https://a.test/2"), response(200, {{"Cache-Control", "max-age=600"}}, std::string(1200, 'b')), T + 1, T + 1);
+      cache.lookup(request("https://a.test/1"), T + 2);                                                       // 1 is used, 2 is now the oldest
+      cache.store(request("https://a.test/3"), response(200, {{"Cache-Control", "max-age=600"}}, std::string(1200, 'c')), T + 3, T + 3);
+      CHECK(cache.lookup(request("https://a.test/1"), T + 4).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/3"), T + 4).decision == CacheDecision::Fresh &&
+            cache.lookup(request("https://a.test/2"), T + 4).decision == CacheDecision::Miss);
+      HttpCache copy;
+      copy.from_json(cache.to_json());
+      CHECK(copy.entries() == cache.entries() && copy.lookup(request("https://a.test/3"), T + 5).entry.body == std::string(1200, 'c'));
+      copy.clear();
+      CHECK(copy.entries() == 0 && copy.bytes() == 0);
+    }
+  }
+  // ---- P4/S108: Content-Security-Policy, Referrer-Policy and the cross-origin isolation headers.
+  {
+    auto u = [](const char *text) { return *parse_url(text); };
+    const Url page = u("https://app.example.com/index.html");
+    auto csp = [&](const char *text, bool report_only = false) { return CspPolicy::parse(text, report_only); };
+    {
+      auto p = csp("default-src 'self'; img-src https: data:; script-src 'self' cdn.example.net *.gstatic.com; connect-src 'none'");
+      CHECK(p.size() == 1 && p[0].has("default-src") && !p[0].has("font-src"));
+      CHECK(p[0].allows_url("script-src", u("https://app.example.com/a.js"), page));
+      CHECK(!p[0].allows_url("script-src", u("https://evil.test/a.js"), page));
+      CHECK(p[0].allows_url("script-src", u("https://cdn.example.net/a.js"), page));
+      CHECK(p[0].allows_url("script-src", u("https://ssl.gstatic.com/a.js"), page) && !p[0].allows_url("script-src", u("https://gstatic.com/a.js"), page));
+      CHECK(p[0].allows_url("img-src", u("https://anywhere.test/i.png"), page) && !p[0].allows_url("img-src", u("http://anywhere.test/i.png"), page));
+      CHECK(!p[0].allows_url("connect-src", u("https://app.example.com/api"), page));          // 'none'
+      CHECK(p[0].allows_url("font-src", u("https://app.example.com/f.woff"), page) && !p[0].allows_url("font-src", u("https://x.test/f.woff"), page));  // default-src
+      CHECK(p[0].allows_url("frame-ancestors-not-set", u("https://x.test/"), page));          // no directive, no default for unknown names: allowed
+    }
+    {  // Ports, paths, schemes, and the upgrade rule for 'self'.
+      auto p = csp("script-src https://a.test:8443/lib/ http://b.test/exact.js 'self'");
+      CHECK(p[0].allows_url("script-src", u("https://a.test:8443/lib/x.js"), page) && !p[0].allows_url("script-src", u("https://a.test/lib/x.js"), page) &&
+            !p[0].allows_url("script-src", u("https://a.test:8443/other/x.js"), page));
+      CHECK(p[0].allows_url("script-src", u("http://b.test/exact.js"), page) && p[0].allows_url("script-src", u("https://b.test/exact.js"), page) && !p[0].allows_url("script-src", u("http://b.test/other.js"), page));
+      const Url http_page = u("http://app.example.com/");
+      CHECK(p[0].allows_url("script-src", u("https://app.example.com/a.js"), http_page));      // 'self' allows the https upgrade
+      CHECK(!p[0].allows_url("script-src", u("http://app.example.com/a.js"), page));           // but never a downgrade
+    }
+    {  // Inline: unsafe-inline, nonces and hashes; a nonce turns unsafe-inline off; eval.
+      auto a = csp("script-src 'unsafe-inline'");
+      auto b = csp("script-src 'unsafe-inline' 'nonce-abc123'");
+      auto c = csp("script-src 'sha256-qznLcsROx4GACP2dm0UCKCzCG+HiZ1guq6ZZDob/Tng='");
+      CHECK(a[0].allows_inline("script-src", "", "") && !b[0].allows_inline("script-src", "", "") && b[0].allows_inline("script-src", "abc123", "") &&
+            !b[0].allows_inline("script-src", "wrong", ""));
+      CHECK(c[0].allows_inline("script-src", "", "sha256-qznLcsROx4GACP2dm0UCKCzCG+HiZ1guq6ZZDob/Tng=") && !c[0].allows_inline("script-src", "", "sha256-other"));
+      CHECK(!csp("default-src 'self'")[0].allows_inline("script-src", "", "") && csp("img-src *")[0].allows_inline("script-src", "", ""));
+      CHECK(!csp("script-src 'self'")[0].allows_eval() && csp("script-src 'self' 'unsafe-eval'")[0].allows_eval() && csp("img-src *")[0].allows_eval());
+    }
+    {  // frame-ancestors, form-action, flags, several policies, report-only, repeats, case.
+      auto fa = csp("frame-ancestors 'self' https://partner.test");
+      CHECK(fa[0].allows_embedder(u("https://app.example.com/other"), page) && fa[0].allows_embedder(u("https://partner.test/x"), page) && !fa[0].allows_embedder(u("https://evil.test/"), page));
+      CHECK(!csp("frame-ancestors 'none'")[0].allows_embedder(page, page) && csp("img-src *")[0].allows_embedder(u("https://evil.test/"), page));
+      CHECK(!csp("form-action 'self'")[0].allows_navigation_target("form-action", u("https://evil.test/post"), page));
+      auto flags = csp("upgrade-insecure-requests; block-all-mixed-content; default-src *");
+      CHECK(flags[0].upgrade_insecure_requests() && flags[0].block_all_mixed_content() && !csp("default-src *")[0].upgrade_insecure_requests());
+      auto two = csp("script-src 'self', script-src https://cdn.test");
+      CHECK(two.size() == 2 && !csp_all_allow_url(two, "script-src", u("https://cdn.test/a.js"), page) && !csp_all_allow_url(two, "script-src", u("https://app.example.com/a.js"), page));
+      auto report = csp("script-src 'none'", true);
+      CHECK(report[0].report_only() && csp_all_allow_url(report, "script-src", u("https://x.test/a.js"), page));
+      CHECK(csp("script-src 'self'; script-src *")[0].allows_url("script-src", u("https://x.test/a.js"), page) == false);  // the first one wins
+      CHECK(csp("SCRIPT-SRC 'SELF'")[0].allows_url("script-src", u("https://app.example.com/a.js"), page));
+      CHECK(csp("worker-src 'none'; script-src *")[0].allows_url("worker-src", u("https://x.test/w.js"), page) == false);
+      CHECK(csp("child-src 'none'; script-src *")[0].allows_url("worker-src", u("https://x.test/w.js"), page) == false);
+      CHECK(csp("script-src *")[0].allows_url("worker-src", u("https://x.test/w.js"), page));
+      CHECK(csp("").empty() && csp(" , ,").empty());
+      CHECK(!csp("script-src")[0].allows_url("script-src", u("https://x.test/a.js"), page));  // an empty list allows nothing
+    }
+    {  // Referrer-Policy: all eight, on same-origin, cross-origin and downgrade navigations.
+      const Url from = u("https://shop.example.com/cart?id=7#top"), same = u("https://shop.example.com/pay"), cross = u("https://other.test/x"), down = u("http://other.test/x");
+      struct Row { const char *header; const char *same_ref, *cross_ref, *down_ref; };
+      const Row rows[] = {
+          {"no-referrer", "", "", ""},
+          {"no-referrer-when-downgrade", "https://shop.example.com/cart?id=7", "https://shop.example.com/cart?id=7", ""},
+          {"same-origin", "https://shop.example.com/cart?id=7", "", ""},
+          {"origin", "https://shop.example.com/", "https://shop.example.com/", "https://shop.example.com/"},
+          {"strict-origin", "https://shop.example.com/", "https://shop.example.com/", ""},
+          {"origin-when-cross-origin", "https://shop.example.com/cart?id=7", "https://shop.example.com/", "https://shop.example.com/"},
+          {"strict-origin-when-cross-origin", "https://shop.example.com/cart?id=7", "https://shop.example.com/", ""},
+          {"unsafe-url", "https://shop.example.com/cart?id=7", "https://shop.example.com/cart?id=7", "https://shop.example.com/cart?id=7"},
+      };
+      for (const Row &row : rows) {
+        const ReferrerPolicy policy = parse_referrer_policy(row.header);
+        CHECK(referrer_for(policy, from, same) == row.same_ref && referrer_for(policy, from, cross) == row.cross_ref && referrer_for(policy, from, down) == row.down_ref);
+      }
+      CHECK(parse_referrer_policy("") == default_referrer_policy() && parse_referrer_policy("nonsense") == default_referrer_policy());
+      CHECK(parse_referrer_policy("no-referrer, strict-origin") == ReferrerPolicy::StrictOrigin);          // the last known token wins
+      CHECK(parse_referrer_policy("unsafe-url, made-up-value") == ReferrerPolicy::UnsafeUrl);              // an unknown last token is skipped
+      CHECK(referrer_for(ReferrerPolicy::UnsafeUrl, from, u("ftp://x.test/")).empty());
+    }
+    {  // CORP, COEP, COOP.
+      const Url doc = u("https://app.example.com/"), same_site = u("https://img.example.com/a.png"), cross = u("https://cdn.other.test/a.png");
+      CHECK(corp_allows("", doc, cross) && corp_allows("cross-origin", doc, cross) && !corp_allows("same-origin", doc, cross) && corp_allows("same-origin", doc, u("https://app.example.com/a.png")));
+      CHECK(corp_allows("same-site", doc, same_site) && !corp_allows("same-site", doc, cross) && !corp_allows("same-site", doc, u("http://img.example.com/a.png")));
+      CHECK(corp_allows("garbage", doc, cross) && !corp_allows("SAME-ORIGIN", doc, cross));
+      CHECK(parse_coep("require-corp") == Coep::RequireCorp && parse_coep("credentialless; report-to=\"x\"") == Coep::Credentialless && parse_coep("") == Coep::UnsafeNone);
+      CHECK(coep_allows_load(Coep::UnsafeNone, true, false, "", doc, cross));
+      CHECK(!coep_allows_load(Coep::RequireCorp, true, false, "", doc, cross));                    // no opt-in
+      CHECK(coep_allows_load(Coep::RequireCorp, true, false, "cross-origin", doc, cross) && !coep_allows_load(Coep::RequireCorp, true, false, "same-origin", doc, cross));
+      CHECK(coep_allows_load(Coep::RequireCorp, false, false, "", doc, doc) && coep_allows_load(Coep::RequireCorp, true, true, "", doc, cross));  // same-origin and CORS loads are exempt
+      CHECK(coep_allows_load(Coep::Credentialless, true, false, "", doc, cross));
+      CHECK(parse_coop("same-origin") == Coop::SameOrigin && parse_coop("same-origin-allow-popups") == Coop::SameOriginAllowPopups && parse_coop("x") == Coop::UnsafeNone);
+      CHECK(!coop_requires_new_group(Coop::UnsafeNone, doc, Coop::UnsafeNone, cross));
+      CHECK(!coop_requires_new_group(Coop::SameOrigin, doc, Coop::SameOrigin, u("https://app.example.com/two")));
+      CHECK(coop_requires_new_group(Coop::SameOrigin, doc, Coop::SameOrigin, cross) && coop_requires_new_group(Coop::SameOrigin, doc, Coop::UnsafeNone, doc));
+      CHECK(coop_requires_new_group(Coop::UnsafeNone, doc, Coop::SameOrigin, doc));
+    }
+    {  // HSTS corners the older tests did not name.
+      HttpsPolicy hsts;
+      const int64_t now = 1000000;
+      CHECK(hsts.record_header("example.com", true, "max-age=31536000; includeSubDomains", now) && hsts.requires_https("deep.sub.example.com"));
+      CHECK(!hsts.record_header("plain.test", false, "max-age=31536000", now) && !hsts.requires_https("plain.test"));   // never from http
+      hsts.record_header("example.com", true, "max-age=0", now + 1);
+      CHECK(!hsts.requires_https("example.com"));                                                                       // max-age=0 forgets it
+      hsts.record_header("10.0.0.1", true, "max-age=31536000", now);
+      hsts.record_header("[::1]", true, "max-age=31536000", now);
+      CHECK(!hsts.requires_https("10.0.0.1") && !hsts.requires_https("[::1]"));                                         // RFC 6797: an IP address is never an HSTS host
+    }
+  }
+  // ---- P4/S106: cookie rules beyond the basics. Each check names one rule of RFC 6265 / 6265bis.
+  {
+    const double now = 1000000.0;
+    auto u = [](const char *text) { return *parse_url(text); };
+    // Public suffixes cannot be claimed (supercookies); the host may still set a host-only cookie for itself.
+    CHECK(cookie_domain_is_public_suffix("com") && cookie_domain_is_public_suffix("co.uk") && cookie_domain_is_public_suffix("github.io") &&
+          !cookie_domain_is_public_suffix("example.com") && !cookie_domain_is_public_suffix("shop.co.uk"));
+    CHECK(cookie_site_of("a.b.example.com") == "example.com" && cookie_site_of("www.shop.co.uk") == "shop.co.uk" &&
+          cookie_site_of("alice.github.io") == "alice.github.io" && cookie_site_of("example.com") == "example.com" &&
+          cookie_site_of("localhost") == "localhost" && cookie_site_of("10.0.0.1") == "10.0.0.1");
+    {
+      CookieJar jar;
+      CHECK(!jar.set_from_header(u("https://www.example.com/"), "a=1; Domain=com", now));
+      CHECK(!jar.set_from_header(u("https://www.example.co.uk/"), "a=1; Domain=co.uk", now));
+      CHECK(!jar.set_from_header(u("https://alice.github.io/"), "a=1; Domain=github.io", now));
+      CHECK(!jar.set_from_header(u("https://www.example.com/"), "a=1; Domain=other.com", now));
+      CHECK(jar.set_from_header(u("https://www.example.com/"), "a=1; Domain=example.com", now) && jar.size() == 1);
+      CHECK(jar.header_for(u("https://shop.example.com/"), now) == "a=1");
+      CHECK(jar.set_from_header(u("https://localhost/"), "b=2; Domain=localhost", now) && jar.header_for(u("https://localhost/"), now) == "b=2" &&
+            jar.header_for(u("https://x.localhost/"), now).find("b=2") == std::string::npos);  // stayed host-only
+      CookieJar ip;
+      CHECK(ip.set_from_header(u("http://10.0.0.1/"), "c=3; Domain=0.0.1", now) == false);
+    }
+    // Secure cookies only from secure origins; SameSite=None needs Secure; prefixes.
+    {
+      CookieJar jar;
+      CHECK(!jar.set_from_header(u("http://example.com/"), "a=1; Secure", now));
+      CHECK(jar.set_from_header(u("https://example.com/"), "a=1; Secure", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "b=1; SameSite=None", now));
+      CHECK(jar.set_from_header(u("https://example.com/"), "b=1; SameSite=None; Secure", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "__Secure-x=1", now));
+      CHECK(jar.set_from_header(u("https://example.com/"), "__Secure-x=1; Secure", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "__Host-y=1; Secure; Domain=example.com; Path=/", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "__Host-y=1; Secure; Path=/app", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "__Host-y=1; Path=/", now));
+      CHECK(jar.set_from_header(u("https://example.com/"), "__Host-y=1; Secure; Path=/", now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "__host-z=1; Secure; Domain=example.com", now));  // prefixes are case-insensitive
+      // A page over http cannot overwrite a Secure cookie of the same name.
+      CHECK(!jar.set_from_header(u("http://example.com/"), "a=evil", now));
+      CHECK(jar.header_for(u("https://example.com/"), now).find("a=1") != std::string::npos);
+      // ...and cannot delete it either.
+      CHECK(!jar.set_from_header(u("http://example.com/"), "a=; Max-Age=0", now) && jar.header_for(u("https://example.com/"), now).find("a=1") != std::string::npos);
+    }
+    // Script cannot overwrite an HttpOnly cookie, nor delete it.
+    {
+      CookieJar jar;
+      CHECK(jar.set_from_header(u("https://example.com/"), "sid=secret; HttpOnly", now));
+      jar.set_from_document(u("https://example.com/"), "sid=forged", now);
+      jar.set_from_document(u("https://example.com/"), "sid=; Max-Age=0", now);
+      CHECK(jar.header_for(u("https://example.com/"), now) == "sid=secret" && jar.document_string(u("https://example.com/"), now).empty());
+    }
+    // Limits: name+value 4096 bytes, an attribute value 1024, control characters, a 400-day expiry cap.
+    {
+      CookieJar jar;
+      CHECK(jar.set_from_header(u("https://example.com/"), "n=" + std::string(4090, 'v'), now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "n2=" + std::string(4095, 'v'), now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), "p=1; Path=/" + std::string(1100, 'a'), now));
+      CHECK(!jar.set_from_header(u("https://example.com/"), std::string("c=bad\x01value"), now));
+      CHECK(jar.set_from_header(u("https://example.com/"), "long=1; Max-Age=999999999", now));
+      double longest = 0;
+      for (const auto &c : jar.cookies()) if (c.name == "long") longest = c.expires;
+      CHECK(longest > 0 && longest <= now + 400.0 * 86400.0 + 1);
+    }
+    // Per-domain cap (180), total cap (3000), oldest evicted first.
+    {
+      CookieJar jar;
+      for (int i = 0; i < 200; ++i) jar.set_from_header(u("https://example.com/"), "k" + std::to_string(i) + "=v", now + i);
+      CHECK(jar.size() == 180);
+      bool oldest_gone = true, newest_kept = false;
+      for (const auto &c : jar.cookies()) { if (c.name == "k0") oldest_gone = false; if (c.name == "k199") newest_kept = true; }
+      CHECK(oldest_gone && newest_kept);
+      CookieJar big;
+      for (int i = 0; i < 3100; ++i) big.set_from_header(u(("https://h" + std::to_string(i) + ".example.org/").c_str()), "k=v", now + i);
+      CHECK(big.size() == 3000);
+    }
+    // Header order: longer paths first, then oldest first; an overwrite keeps its creation time.
+    {
+      CookieJar jar;
+      jar.set_from_header(u("https://example.com/a/b/"), "deep=1; Path=/a/b", now);
+      jar.set_from_header(u("https://example.com/"), "first=1; Path=/", now + 1);
+      jar.set_from_header(u("https://example.com/"), "second=1; Path=/", now + 2);
+      jar.set_from_header(u("https://example.com/"), "first=updated; Path=/", now + 3);
+      CHECK(jar.header_for(u("https://example.com/a/b/c"), now + 10) == "deep=1; first=updated; second=1");
+    }
+    // SameSite: Lax is the default; the context decides.
+    {
+      CookieJar jar;
+      jar.set_from_header(u("https://example.com/"), "lax=1", now);
+      jar.set_from_header(u("https://example.com/"), "strict=1; SameSite=Strict", now + 1);
+      jar.set_from_header(u("https://example.com/"), "none=1; SameSite=None; Secure", now + 2);
+      auto header = [&](bool same_site, bool navigation, bool safe) {
+        CookieContext ctx;
+        ctx.same_site_request = same_site; ctx.top_level_navigation = navigation; ctx.safe_method = safe;
+        return jar.header_for(u("https://example.com/"), now + 5, ctx);
+      };
+      CHECK(header(true, false, true) == "lax=1; strict=1; none=1");
+      CHECK(header(false, false, true) == "none=1");              // a cross-site subresource
+      CHECK(header(false, true, true) == "lax=1; none=1");        // a cross-site link click (GET)
+      CHECK(header(false, true, false) == "none=1");              // a cross-site form POST
+    }
+    // Partitioned cookies belong to one top-level site; the older entry point keeps them same-site only.
+    {
+      CookieJar jar;
+      CHECK(!jar.set_from_header(u("https://widget.example/"), "p=1; Partitioned", now, "news.test"));  // needs Secure
+      CHECK(jar.set_from_header(u("https://widget.example/"), "p=1; Secure; SameSite=None; Partitioned", now, "news.test"));
+      jar.set_from_header(u("https://widget.example/"), "q=1; Secure; SameSite=None", now);
+      CookieContext on_news, on_blog;
+      on_news.top_level_site = "news.test"; on_news.same_site_request = false;
+      on_blog.top_level_site = "blog.test"; on_blog.same_site_request = false;
+      CHECK(jar.header_for(u("https://widget.example/"), now + 1, on_news) == "p=1; q=1");
+      CHECK(jar.header_for(u("https://widget.example/"), now + 1, on_blog) == "q=1");
+      CHECK(jar.header_for(u("https://widget.example/"), now + 1, false, false) == "p=1; q=1" ||
+            jar.header_for(u("https://widget.example/"), now + 1, false, false) == "q=1");
+      CHECK(jar.header_for(u("https://widget.example/"), now + 1, true, false) == "q=1");
+    }
+    // Persistence keeps the new attributes; a renderer cannot launder them.
+    {
+      CookieJar jar;
+      jar.set_from_header(u("https://example.com/"), "s=1; SameSite=Strict", now);
+      jar.set_from_header(u("https://example.com/"), "w=1; Secure; SameSite=None; Partitioned", now, "top.test");
+      CookieJar again;
+      again.from_json(jar.to_json());
+      CookieContext cross;
+      cross.same_site_request = false; cross.top_level_site = "top.test";
+      CHECK(again.header_for(u("https://example.com/"), now + 1, cross) == "w=1");
+      // The renderer hands back a state that claims a Strict cookie is None and invents a __Host- cookie.
+      Json lie = Json::make_array();
+      Json a = Json::make_object();
+      a.set("name", "s"); a.set("value", "2"); a.set("domain", "example.com"); a.set("path", "/"); a.set("expires", -1); a.set("secure", false); a.set("hostOnly", true); a.set("sameSite", "none");
+      lie.array.push_back(a);
+      Json b = Json::make_object();
+      b.set("name", "__Host-forged"); b.set("value", "1"); b.set("domain", "example.com"); b.set("path", "/"); b.set("expires", -1); b.set("secure", false); b.set("hostOnly", true);
+      lie.array.push_back(b);
+      jar.merge_renderer_state(u("https://example.com/"), lie, now + 2);
+      CookieContext cross2;
+      cross2.same_site_request = false;
+      CHECK(jar.header_for(u("https://example.com/"), now + 3, cross2).empty());  // "s" is still Strict
+      CookieContext same;
+      CHECK(jar.header_for(u("https://example.com/"), now + 3, same) == "s=2" && jar.header_for(u("https://example.com/"), now + 3, same).find("forged") == std::string::npos);
+    }
+    // Two jars never share anything (a private window has its own).
+    {
+      CookieJar normal, priv;
+      normal.set_from_header(u("https://example.com/"), "a=1", now);
+      CHECK(priv.header_for(u("https://example.com/"), now).empty() && priv.size() == 0);
+    }
+  }
+  // ---- P4/S111: every network failure code reads as a stage, a title and a plain sentence.
+  {
+    const char *codes[] = {"net.offline", "dns.invalid-name", "dns.not-found", "dns.no-address", "dns.timeout", "dns.refused", "dns.remote",
+                           "net.connect", "net.timeout", "net.cancelled", "net.protocol", "net.decode", "net.too-large", "net.invalid-request",
+                           "net.too-many-redirects", "net.redirect-loop", "net.redirect-scheme", "net.auth-insecure", "net.auth-unsupported",
+                           "net.blocked", "tls.cert-name", "tls.cert-expired", "tls.cert-revoked", "tls.cert-untrusted", "tls.version", "tls.handshake",
+                           "proxy.connect", "proxy.auth", "proxy.failclosed"};
+    for (const char *code : codes) {
+      const NetErrorInfo info = describe_net_error(code, "", "example.test");
+      CHECK(info.code == code && info.stage != NetStage::Unknown && !info.title.empty() &&
+            info.detail.find("Stage: " + info.stage_name) != std::string::npos && info.detail.find("%h") == std::string::npos);
+      // The host appears in the copy for every code but the ones that have no site to name.
+      CHECK(info.detail.find("example.test") != std::string::npos || std::string(code) == "net.cancelled");
+    }
+    CHECK(!describe_net_error("net.cancelled", "", "x").show_page && describe_net_error("dns.not-found", "", "x").show_page);
+    CHECK(describe_net_error("dns.timeout", "", "x").retryable && !describe_net_error("tls.cert-name", "", "x").retryable &&
+          !describe_net_error("net.redirect-loop", "", "x").retryable);
+    CHECK(describe_net_error("dns.not-found", "", "").detail.find("that site") != std::string::npos);
+    const NetErrorInfo unknown = describe_net_error("something.new", "", "example.test");
+    CHECK(unknown.stage == NetStage::Unknown && unknown.title == "Something went wrong" && unknown.code == "something.new");
+    CHECK(describe_net_error("", "", "example.test").code == "net.unknown");
+    // The older free-text errors land on the same codes.
+    CHECK(classify_message("fail-closed: I have no transport for a ftp proxy") == "proxy.failclosed");
+    CHECK(classify_message("I could not look up my proxy 10.0.0.1") == "proxy.connect");
+    CHECK(classify_message("I could not look up example.test") == "dns.not-found");
+    CHECK(classify_message("I could not reach that server at example.test:443 (error 111)") == "net.connect");
+    CHECK(classify_message("the request took longer than its time limit") == "net.timeout");
+    CHECK(classify_message("I could not decode that response (gzip): the gzip checksum does not match") == "net.decode");
+    CHECK(classify_message("that response was larger than I will hold in memory") == "net.too-large");
+    CHECK(classify_message("that page redirected more times than I will follow") == "net.too-many-redirects");
+    CHECK(classify_message("the server did not answer in time") == "net.timeout");
+    // Windows certificate-policy results: only success and "no revocation information" are accepted.
+    CHECK(certificate_verdict(0) == CertVerdict::Accept && certificate_verdict(0x80092012ul) == CertVerdict::Accept && certificate_verdict(0x80092013ul) == CertVerdict::Accept);
+    CHECK(certificate_verdict(0x800B010Ful) == CertVerdict::WrongName && certificate_verdict(0x800B0101ul) == CertVerdict::Expired &&
+          certificate_verdict(0x80092010ul) == CertVerdict::Revoked && certificate_verdict(0x800B0109ul) == CertVerdict::Untrusted &&
+          certificate_verdict(0x800B010Aul) == CertVerdict::Untrusted);
+    for (unsigned long unknown : {1ul, 0x800B0100ul, 0x800B0110ul, 0x80090308ul, 0xFFFFFFFFul}) CHECK(certificate_verdict(unknown) == CertVerdict::Other);
+    CHECK(classify_message("the certificate this server sent has expired or is not valid yet, so I stopped") == "tls.cert-expired");
+    CHECK(classify_message("the certificate this server sent is revoked, so I stopped") == "tls.cert-revoked");
+    CHECK(classify_message("the certificate this server sent does not chain to a root I trust, so I stopped") == "tls.cert-untrusted");
+    CHECK(classify_message("the certificate this server sent is not for example.com, so I stopped") == "tls.cert-name");
+    CHECK(classify_message("the TLS handshake with example.com failed (0x80090308)") == "tls.handshake");
+    CHECK(classify_message("that server did not send an HTTP response I could read") == "net.protocol");
+    CHECK(classify_message("the server answered 500").empty() && classify_message("").empty());
+    CHECK(describe_net_error("", "I could not look up example.test", "example.test").code == "dns.not-found");
+  }
+  // ---- P4/S103: redirects and authentication, with scripted servers and a fake credential prompt.
+  {
+    CHECK(md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e" && md5_hex("abc") == "900150983cd24fb0d6963f7d28e17f72" &&
+          md5_hex("message digest") == "f96b697d7cb7938d525a2f31aaf161d0" &&
+          md5_hex("12345678901234567890123456789012345678901234567890123456789012345678901234567890") == "57edf4a22be3c955ac49da2e2107b67a");
+    CHECK(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    // RFC 2617 section 3.5 and RFC 7616 section 3.9.1 worked examples.
+    AuthChallenge md5c;
+    md5c.scheme = "digest";
+    md5c.params = {{"realm", "testrealm@host.com"}, {"nonce", "dcd98b7102dd2f0e8b11d0f600bfb0c093"}, {"qop", "auth,auth-int"}, {"opaque", "5ccc069c403ebaf9f0171e9517f40e41"}};
+    DigestState state;
+    std::string value, why;
+    CHECK(digest_authorization(md5c, "Mufasa", "Circle Of Life", "GET", "/dir/index.html", "0a4f113b", state, value, why));
+    CHECK(value.find("response=\"6629fae49393a05397450978507c4ef1\"") != std::string::npos && value.find("nc=00000001") != std::string::npos &&
+          value.find("opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"") != std::string::npos && value.find("qop=auth, nc=") != std::string::npos && value.find("auth-int") == std::string::npos);
+    CHECK(digest_authorization(md5c, "Mufasa", "Circle Of Life", "GET", "/dir/index.html", "0a4f113b", state, value, why) && value.find("nc=00000002") != std::string::npos);
+    AuthChallenge shac;
+    shac.scheme = "digest";
+    shac.params = {{"realm", "http-auth@example.org"}, {"nonce", "7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v"}, {"qop", "auth, auth-int"}, {"algorithm", "SHA-256"}};
+    DigestState fresh;
+    CHECK(digest_authorization(shac, "Mufasa", "Circle of Life", "GET", "/dir/index.html", "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ", fresh, value, why) &&
+          value.find("response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\"") != std::string::npos && value.find("algorithm=SHA-256") != std::string::npos);
+    AuthChallenge legacy;  // RFC 2069 form: no qop, so no nc or cnonce
+    legacy.scheme = "digest";
+    legacy.params = {{"realm", "r"}, {"nonce", "n1"}};
+    DigestState none;
+    CHECK(digest_authorization(legacy, "u", "p", "GET", "/x", "ignored", none, value, why) && value.find("cnonce") == std::string::npos &&
+          value.find("response=\"64026ff7531da42d94af2e92d57f1033\"") != std::string::npos);
+    AuthChallenge only_int = md5c;
+    only_int.params[2].second = "auth-int";
+    CHECK(!digest_authorization(only_int, "u", "p", "GET", "/x", "c", none, value, why) && why.find("auth-int") != std::string::npos);
+    CHECK(!digest_authorization(legacy, "bad\"user", "p", "GET", "/x", "c", none, value, why));
+    AuthChallenge unknown_alg = md5c;
+    unknown_alg.params.push_back({"algorithm", "SHA-512-256"});
+    CHECK(!digest_authorization(unknown_alg, "u", "p", "GET", "/x", "c", none, value, why));
+    CHECK(basic_authorization("Aladdin", "open sesame") == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+
+    auto parsed = parse_challenges({"Basic realm=\"a, b\", Digest realm=\"x\\\"y\", nonce=\"n\", qop=\"auth,auth-int\", algorithm=SHA-256", "Negotiate abc123==, Bearer"});
+    CHECK(parsed.size() == 4 && parsed[0].scheme == "basic" && parsed[0].param("realm") == "a, b");
+    CHECK(parsed[1].scheme == "digest" && parsed[1].param("realm") == "x\"y" && parsed[1].param("qop") == "auth,auth-int" && parsed[1].param("algorithm") == "SHA-256");
+    CHECK(parsed[2].scheme == "negotiate" && parsed[2].param("token68") == "abc123==" && parsed[3].scheme == "bearer");
+    CHECK(parse_challenges({"", ",,,", "=", "\"\"\""}).size() <= 1);  // garbage never throws
+    CHECK(choose_challenge(parsed).scheme == "digest" && choose_challenge(parsed).param("algorithm") == "SHA-256");
+    CHECK(choose_challenge(parse_challenges({"Negotiate", "Bearer realm=x"})).scheme.empty());
+    CHECK(choose_challenge(parse_challenges({"Basic realm=a, Digest realm=b, nonce=n"})).scheme == "digest");
+
+    // Scripted servers: each reply closes its connection, so every request takes the next script entry.
+    uint64_t clock = 1000;
+    std::vector<std::string> replies;
+    std::deque<std::string> logs;
+    auto run_follow = [&](FetchRequest request, FollowOptions options) {
+      logs.clear();
+      size_t next = 0;
+      ConnectionPool pool([&](const PoolKey &, int, std::string &error) -> std::unique_ptr<Stream> {
+        if (next >= replies.size()) { error = "no more scripted replies"; return nullptr; }
+        auto s = std::make_unique<ScriptedStream>();
+        s->replies = {replies[next++]};
+        logs.emplace_back();
+        s->sink = &logs.back();
+        return s;
+      }, [&] { return clock; });
+      HttpClient client(pool, [&] { return clock; });
+      return follow(client, request, options);
+    };
+    auto moved = [](int code, const std::string &where) {
+      return "HTTP/1.1 " + std::to_string(code) + " Moved\r\nLocation: " + where + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    };
+    const std::string done = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
+    FetchRequest start;
+    start.host = "a.test";
+    start.path = "/start";
+    FollowOptions defaults;
+
+    replies = {moved(301, "/two"), moved(302, "http://b.test:8080/three?x=1"), done};
+    auto r = run_follow(start, defaults);
+    CHECK(r.ok() && r.redirects == 2 && r.last.response.body == "done" && r.chain.size() == 3 && r.final_url == "http://b.test:8080/three?x=1" &&
+          r.chain[1] == "http://a.test/two");
+    // Methods and bodies.
+    FetchRequest post = start;
+    post.method = "POST"; post.body = "a=1"; post.headers = {{"Content-Type", "text/plain"}};
+    for (int code : {301, 302, 303}) {
+      replies = {moved(code, "/next"), done};
+      r = run_follow(post, defaults);
+            CHECK(r.ok() && logs[1].rfind("GET /next", 0) == 0 && logs[1].find("a=1") == std::string::npos && logs[1].find("Content-Type") == std::string::npos);
+    }
+    for (int code : {307, 308}) {
+      replies = {moved(code, "/next"), done};
+      r = run_follow(post, defaults);
+      CHECK(r.ok() && logs[1].rfind("POST /next", 0) == 0 && logs[1].find("a=1") != std::string::npos);
+    }
+    FetchRequest head = start;
+    head.method = "HEAD";
+    replies = {moved(303, "/next"), done};
+    r = run_follow(head, defaults);
+    CHECK(logs.size() == 2 && logs[1].rfind("HEAD /next", 0) == 0);
+    // Credentials and cookies stay with their origin.
+    FetchRequest secret = start;
+    secret.headers = {{"Authorization", "Bearer t"}, {"Cookie", "s=1"}, {"X-Mine", "keep"}, {"X-Token", "tok"}};
+    replies = {moved(302, "/same"), moved(302, "http://other.test/away"), done};
+    FollowOptions strict = defaults;
+    strict.sensitive_headers = {"X-Token"};
+    r = run_follow(secret, strict);
+    CHECK(r.ok() && logs[1].find("Authorization: Bearer t") != std::string::npos && logs[1].find("Cookie: s=1") != std::string::npos);
+    CHECK(logs[2].find("Authorization") == std::string::npos && logs[2].find("Cookie") == std::string::npos &&
+          logs[2].find("X-Token") == std::string::npos && logs[2].find("X-Mine: keep") != std::string::npos);
+    // A port change is another origin.
+    replies = {moved(302, "http://a.test:81/x"), done};
+    r = run_follow(secret, defaults);
+    CHECK(logs[1].find("Authorization") == std::string::npos);
+    // https to http is allowed, and reported.
+    FetchRequest secure = start;
+    secure.scheme = "https"; secure.port = 443;
+    replies = {moved(302, "http://a.test/plain")};
+    replies.push_back(done);
+    // (no TLS provider on Linux: the scripted connector stands in for the whole stack)
+    r = run_follow(secure, defaults);
+    CHECK(r.ok() && r.downgraded);
+    // Loops, limits, bad targets.
+    replies = {moved(302, "/b"), moved(302, "/start"), moved(302, "/b"), moved(302, "/start"), moved(302, "/b"), moved(302, "/start"), done};
+    r = run_follow(start, defaults);
+    CHECK(!r.ok() && r.error_code == "net.redirect-loop");
+    replies.clear();
+    for (int i = 0; i < 25; ++i) replies.push_back(moved(302, "/p" + std::to_string(i)));
+    r = run_follow(start, defaults);
+    CHECK(!r.ok() && r.error_code == "net.too-many-redirects" && r.redirects == 21);
+    FollowOptions three = defaults;
+    three.max_redirects = 3;
+    r = run_follow(start, three);
+    CHECK(r.error_code == "net.too-many-redirects" && r.chain.size() == 4);
+    for (const char *bad : {"javascript:alert(1)", "data:text/html,hi", "file:///etc/passwd", "ftp://x.test/"}) {
+      replies = {moved(302, bad), done};
+      r = run_follow(start, defaults);
+      CHECK(r.error_code == "net.redirect-scheme" && logs.size() == 1);
+    }
+    replies = {"HTTP/1.1 302 Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"};
+    r = run_follow(start, defaults);  // no Location: the 302 page itself is the answer
+    CHECK(r.ok() && r.last.response.status == 302 && r.redirects == 0);
+    replies = {};
+    r = run_follow(start, defaults);
+    CHECK(!r.ok() && r.error_code == "net.connect");
+
+    // Authentication.
+    auto unauthorized = [](const std::string &challenge) {
+      return "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: " + challenge + "\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
+    };
+    int asked = 0;
+    AuthPrompt seen_prompt;
+    FollowOptions with_credentials;
+    with_credentials.cnonce = [] { return std::string("0a4f113b"); };
+    with_credentials.credentials = [&](const AuthPrompt &prompt, std::string &user, std::string &pass) {
+      ++asked; seen_prompt = prompt; user = "Aladdin"; pass = "open sesame"; return true;
+    };
+    FetchRequest guarded = secure;
+    guarded.path = "/private";
+    replies = {unauthorized("Basic realm=\"Vault\""), done};
+    r = run_follow(guarded, with_credentials);
+    CHECK(r.ok() && r.authenticated && asked == 1 && seen_prompt.realm == "Vault" && seen_prompt.secure && seen_prompt.scheme == "basic" &&
+          logs[1].find("Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==") != std::string::npos && logs[0].find("Authorization") == std::string::npos);
+    replies = {unauthorized("Basic realm=\"Vault\""), unauthorized("Basic realm=\"Vault\""), done};
+    asked = 0;
+    r = run_follow(guarded, with_credentials);
+    CHECK(r.last.response.status == 401 && r.credentials_rejected && !r.authenticated && asked == 1 && logs.size() == 2);
+    FollowOptions decline = with_credentials;
+    decline.credentials = [](const AuthPrompt &, std::string &, std::string &) { return false; };
+    replies = {unauthorized("Basic realm=x"), done};
+    r = run_follow(guarded, decline);
+    CHECK(r.last.response.status == 401 && logs.size() == 1);
+    replies = {unauthorized("Basic realm=x"), done};
+    r = run_follow(guarded, defaults);  // no prompt wired at all
+    CHECK(r.last.response.status == 401 && logs.size() == 1);
+    // Basic over plain http needs an explicit yes.
+    replies = {unauthorized("Basic realm=x"), done};
+    asked = 0;
+    r = run_follow(start, with_credentials);
+    CHECK(r.error_code == "net.auth-insecure" && asked == 0 && logs.size() == 1);
+    FollowOptions permissive = with_credentials;
+    permissive.allow_basic_over_http = true;
+    replies = {unauthorized("Basic realm=x"), done};
+    r = run_follow(start, permissive);
+    CHECK(r.ok() && r.authenticated);
+    // Digest over plain http is fine (the password is never sent), with the fixed client nonce.
+    replies = {unauthorized("Digest realm=\"testrealm@host.com\", qop=\"auth,auth-int\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\""), done};
+    FetchRequest digest_start = start;
+    digest_start.path = "/dir/index.html";
+    r = run_follow(digest_start, with_credentials);
+    CHECK(r.ok() && r.authenticated && logs[1].find("response=\"") != std::string::npos && logs[1].find("cnonce=\"0a4f113b\"") != std::string::npos);
+    // A stale nonce is answered again without asking the user again.
+    asked = 0;
+    replies = {unauthorized("Digest realm=\"r\", nonce=\"one\", qop=auth"), unauthorized("Digest realm=\"r\", nonce=\"two\", qop=auth, stale=true"), done};
+    r = run_follow(digest_start, with_credentials);
+    CHECK(r.ok() && asked == 1 && logs.size() == 3 && logs[2].find("nonce=\"two\"") != std::string::npos && logs[2].find("nc=00000001") != std::string::npos);
+    // Only schemes I cannot answer: the 401 stays the answer and nobody is asked.
+    asked = 0;
+    replies = {unauthorized("Negotiate"), done};
+    r = run_follow(guarded, with_credentials);
+    CHECK(r.last.response.status == 401 && asked == 0 && logs.size() == 1);
+    // Credentials do not follow a redirect to another origin.
+    replies = {unauthorized("Basic realm=x"), moved(302, "http://elsewhere.test/"), done};
+    r = run_follow(guarded, permissive);
+    CHECK(r.ok() && logs.size() == 3 && logs[2].find("Authorization") == std::string::npos);
   }
   // ---- P4/S100: name resolution policy, with a fake system resolver so nothing touches the network.
   {

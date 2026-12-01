@@ -145,52 +145,165 @@ bool CookieJar::fresh(const StoredCookie &cookie, double now) {
   return cookie.expires < 0 || cookie.expires > now;
 }
 
-void CookieJar::set_from_header(const Url &url, const std::string &header, double now) {
-  store(url, header, now, false);
+namespace {
+
+// A short, conservative list of public suffixes with more than one label (and a few hosting suffixes under
+// which unrelated people get subdomains). The full Public Suffix List is a data file I do not carry yet, so a
+// suffix missing from here is not protected from a "Domain=" claim beyond the single-label rule below.
+const char *const kMultiLabelSuffixes[] = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "sch.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.nz", "org.nz", "net.nz", "govt.nz",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "com.br", "net.br", "org.br", "com.cn", "net.cn", "org.cn",
+    "com.mx", "co.in", "net.in", "org.in", "co.za", "org.za", "com.tr", "com.sg", "com.hk", "co.kr", "or.kr",
+    "com.ar", "com.co", "com.tw", "com.ua", "co.il", "co.id", "com.my", "com.ph", "com.vn", "com.eg", "com.sa",
+    "github.io", "gitlab.io", "herokuapp.com", "blogspot.com", "appspot.com", "netlify.app", "vercel.app",
+    "pages.dev", "workers.dev", "cloudfront.net", "azurewebsites.net", "web.app", "firebaseapp.com",
+    "s3.amazonaws.com", "compute.amazonaws.com", "myshopify.com", "wordpress.com", "tumblr.com"};
+
+bool is_ip_literal(const std::string &host) {
+  if (host.empty()) return false;
+  if (host.find(':') != std::string::npos) return true;
+  return std::all_of(host.begin(), host.end(), [](unsigned char c) { return std::isdigit(c) || c == '.'; });
+}
+
+bool has_control(const std::string &text) {
+  return std::any_of(text.begin(), text.end(), [](unsigned char c) { return (c < 0x20 && c != '\t') || c == 0x7f; });
+}
+
+} // namespace
+
+bool cookie_domain_is_public_suffix(const std::string &domain_in) {
+  std::string domain = lower(domain_in);
+  while (!domain.empty() && domain.back() == '.') domain.pop_back();
+  if (domain.empty()) return true;
+  if (domain.find('.') == std::string::npos) return true;  // a single label ("com", "localhost") is never a site
+  for (const char *suffix : kMultiLabelSuffixes)
+    if (domain == suffix) return true;
+  return false;
+}
+
+std::string cookie_site_of(const std::string &host_in) {
+  std::string host = lower(host_in);
+  if (host.empty() || is_ip_literal(host)) return host;
+  // The longest known suffix the host ends with; otherwise the last label.
+  size_t suffix_labels = 1;
+  for (const char *suffix : kMultiLabelSuffixes) {
+    const std::string text = suffix;
+    if (host == text) return host;
+    if (host.size() > text.size() + 1 && host.compare(host.size() - text.size(), text.size(), text) == 0 &&
+        host[host.size() - text.size() - 1] == '.')
+      suffix_labels = std::max<size_t>(suffix_labels, size_t(std::count(text.begin(), text.end(), '.')) + 1);
+  }
+  std::vector<std::string> labels = split(host, '.');
+  if (labels.size() <= suffix_labels) return host;
+  std::string site;
+  for (size_t i = labels.size() - suffix_labels - 1; i < labels.size(); ++i) site += (site.empty() ? "" : ".") + labels[i];
+  return site;
+}
+
+bool CookieJar::set_from_header(const Url &url, const std::string &header, double now,
+                                const std::string &top_level_site) {
+  return store(url, header, now, false, top_level_site);
 }
 
 void CookieJar::set_from_document(const Url &url, const std::string &pair, double now) {
-  store(url, pair, now, true);
+  store(url, pair, now, true, std::string());
 }
 
-void CookieJar::store(const Url &url, const std::string &text, double now, bool from_document) {
+void CookieJar::evict_locked(const std::string &domain) {
+  auto oldest = [&](bool only_domain) {
+    auto found = jar_.end();
+    for (auto it = jar_.begin(); it != jar_.end(); ++it) {
+      if (only_domain && lower(it->second.domain) != domain) continue;
+      if (found == jar_.end() || it->second.created < found->second.created) found = it;
+    }
+    return found;
+  };
+  size_t in_domain = 0;
+  for (const auto &entry : jar_) if (lower(entry.second.domain) == domain) ++in_domain;
+  while (in_domain > 180) {
+    auto victim = oldest(true);
+    if (victim == jar_.end()) break;
+    jar_.erase(victim);
+    --in_domain;
+  }
+  while (jar_.size() > 3000) {
+    auto victim = oldest(false);
+    if (victim == jar_.end()) break;
+    jar_.erase(victim);
+  }
+}
+
+// The rules a cookie must pass to be kept, whoever supplied it. Called with the jar locked.
+bool CookieJar::accept_locked(const Url &url, StoredCookie &cookie, bool from_document, double now) {
+  const bool secure_origin = url.scheme == "https";
+  if (cookie.name.size() + cookie.value.size() > 4096) return false;
+  if (has_control(cookie.name) || has_control(cookie.value)) return false;
+  if (cookie.domain.size() > 253 || cookie.path.size() > 1024) return false;
+  if (cookie.secure && !secure_origin) return false;
+  if (cookie.same_site == SameSite::None && !cookie.secure) return false;
+  const std::string name = lower(cookie.name);
+  if (name.rfind("__secure-", 0) == 0 && !(cookie.secure && secure_origin)) return false;
+  if (name.rfind("__host-", 0) == 0 && !(cookie.secure && secure_origin && cookie.host_only && cookie.path == "/")) return false;
+  if (!cookie.partition.empty() && !cookie.secure) return false;
+  if (cookie.expires > now + 400.0 * 86400.0) cookie.expires = now + 400.0 * 86400.0;
+  for (const auto &entry : jar_) {
+    const StoredCookie &old = entry.second;
+    if (old.name != cookie.name) continue;
+    // A script cannot replace a cookie it cannot see.
+    if (from_document && old.http_only && key_for(old) == key_for(cookie)) return false;
+    // A page loaded over http cannot overwrite or shadow a Secure cookie.
+    if (!secure_origin && old.secure && fresh(old, now) &&
+        (domain_matches(old, url.host) || domain_matches(cookie, old.domain)) && path_matches(old, cookie.path))
+      return false;
+  }
+  return true;
+}
+
+bool CookieJar::store(const Url &url, const std::string &text, double now, bool from_document,
+                      const std::string &top_level_site) {
   auto parts = split(text, ';');
   if (parts.empty())
-    return;
+    return false;
   auto pair = parts[0];
   auto equals = pair.find('=');
   if (equals == std::string::npos)
-    return;
+    return false;
   StoredCookie cookie;
   cookie.name = trim(pair.substr(0, equals));
   cookie.value = trim(pair.substr(equals + 1));
   if (cookie.name.empty())
-    return;
-  cookie.domain = lower(url.host);
+    return false;
+  const std::string host = lower(url.host);
+  cookie.domain = host;
   cookie.host_only = true;
   bool default_path = true;
   bool expired = false;
-  bool has_max_age = false, has_expires = false;
+  bool has_max_age = false, has_expires = false, partitioned = false;
   double expires_date = -1;
   for (size_t i = 1; i < parts.size(); ++i) {
     auto attribute = trim(parts[i]);
     auto split_at = attribute.find('=');
     auto name = lower(trim(attribute.substr(0, split_at)));
     auto value = split_at == std::string::npos ? std::string() : trim(attribute.substr(split_at + 1));
+    if (value.size() > 1024) return false;
     if (name == "domain" && !value.empty()) {
       auto domain = lower(value);
       if (!domain.empty() && domain[0] == '.')
         domain = domain.substr(1);
-      // I only accept a domain the request host actually belongs to.
-      if (domain == lower(url.host) ||
-          (lower(url.host).size() > domain.size() &&
-           lower(url.host).compare(lower(url.host).size() - domain.size(), domain.size(), domain) ==
-               0 &&
-           lower(url.host)[lower(url.host).size() - domain.size() - 1] == '.')) {
+      // A domain the host does not belong to is refused outright, and so is a public suffix (a "supercookie"),
+      // unless the host is that very name, in which case the cookie simply stays host-only.
+      const bool belongs = domain == host ||
+          (host.size() > domain.size() && host.compare(host.size() - domain.size(), domain.size(), domain) == 0 &&
+           host[host.size() - domain.size() - 1] == '.');
+      if (!belongs) return false;
+      if (cookie_domain_is_public_suffix(domain)) {
+        if (domain != host) return false;
+      } else if (is_ip_literal(host)) {
+        if (domain != host) return false;
+      } else {
         cookie.domain = domain;
         cookie.host_only = false;
-      } else {
-        return; // a cookie for somebody else's domain is refused outright
       }
     } else if (name == "path" && !value.empty()) {
       cookie.path = value[0] == '/' ? value : "/";
@@ -216,10 +329,16 @@ void CookieJar::store(const Url &url, const std::string &text, double now, bool 
       // A script cannot create an HttpOnly cookie, whatever it writes.
       if (!from_document)
         cookie.http_only = true;
+    } else if (name == "samesite") {
+      const std::string mode = lower(value);
+      cookie.same_site = mode == "strict" ? SameSite::Strict : mode == "none" ? SameSite::None : SameSite::Lax;
+    } else if (name == "partitioned") {
+      partitioned = true;
     }
   }
   if (default_path)
     cookie.path = normalize_path(url.path);
+  if (partitioned) cookie.partition = top_level_site.empty() ? cookie_site_of(host) : top_level_site;
   if (!has_max_age && has_expires) {
     cookie.expires = expires_date;
     if (expires_date <= now)
@@ -228,18 +347,35 @@ void CookieJar::store(const Url &url, const std::string &text, double now, bool 
   std::lock_guard<std::mutex> lock(mutex_);
   auto key = key_for(cookie);
   if (expired) {
-    jar_.erase(key);
-    return;
+    // An expiring Set-Cookie deletes, but only a cookie the same origin rules would have let it replace.
+    auto old = jar_.find(key);
+    if (old != jar_.end() && !(from_document && old->second.http_only) &&
+        !(url.scheme != "https" && old->second.secure))
+      jar_.erase(old);
+    return false;
   }
+  if (!accept_locked(url, cookie, from_document, now)) return false;
+  auto existing = jar_.find(key);
+  cookie.created = existing != jar_.end() ? existing->second.created : now;
   jar_[key] = cookie;
+  evict_locked(lower(cookie.domain));
+  return true;
 }
-
 
 std::string CookieJar::header_for(const Url &url, double now, bool cross_site,
                                   bool block_third_party) const {
   if (cross_site && block_third_party)
     return {};
-  std::string header;
+  // The older entry point does not know what kind of request this is, so it does not apply SameSite (a
+  // cross-site top-level navigation would lose its Lax cookies). It keeps partitioned cookies on their own site.
+  CookieContext context;
+  context.same_site_request = true;
+  context.top_level_site = cross_site ? std::string("\x01cross") : cookie_site_of(url.host);
+  return header_for(url, now, context);
+}
+
+std::string CookieJar::header_for(const Url &url, double now, const CookieContext &context) const {
+  std::vector<const StoredCookie *> chosen;
   std::lock_guard<std::mutex> lock(mutex_);
   for (const auto &entry : jar_) {
     const auto &cookie = entry.second;
@@ -248,9 +384,23 @@ std::string CookieJar::header_for(const Url &url, double now, bool cross_site,
       continue;
     if (cookie.secure && url.scheme != "https")
       continue;
-    if (!header.empty())
-      header += "; ";
-    header += cookie.name + "=" + cookie.value;
+    if (!cookie.partition.empty() && cookie.partition != context.top_level_site)
+      continue;
+    if (!context.same_site_request) {
+      if (cookie.same_site == SameSite::Strict) continue;
+      if (cookie.same_site == SameSite::Lax && !(context.top_level_navigation && context.safe_method)) continue;
+    }
+    chosen.push_back(&cookie);
+  }
+  // RFC 6265 section 5.4: longer paths first, then the earlier-created.
+  std::stable_sort(chosen.begin(), chosen.end(), [](const StoredCookie *a, const StoredCookie *b) {
+    if (a->path.size() != b->path.size()) return a->path.size() > b->path.size();
+    return a->created < b->created;
+  });
+  std::string header;
+  for (const StoredCookie *cookie : chosen) {
+    if (!header.empty()) header += "; ";
+    header += cookie->name + "=" + cookie->value;
   }
   return header;
 }
@@ -304,6 +454,9 @@ Json CookieJar::to_json() const {
     item.set("secure", cookie.secure);
     item.set("httpOnly", cookie.http_only);
     item.set("hostOnly", cookie.host_only);
+    item.set("created", cookie.created);
+    item.set("sameSite", cookie.same_site == SameSite::Strict ? "strict" : cookie.same_site == SameSite::None ? "none" : "lax");
+    item.set("partition", cookie.partition);
     list.array.push_back(std::move(item));
   }
   return list;
@@ -324,6 +477,10 @@ void CookieJar::from_json(const Json &json) {
     cookie.secure = item.flag("secure");
     cookie.http_only = item.flag("httpOnly");
     cookie.host_only = item.flag("hostOnly", true);
+    cookie.created = item.num("created", 0);
+    const std::string mode = item.str("sameSite", "lax");
+    cookie.same_site = mode == "strict" ? SameSite::Strict : mode == "none" ? SameSite::None : SameSite::Lax;
+    cookie.partition = item.str("partition");
     if (cookie.name.empty() || cookie.domain.empty())
       continue;
     jar_[key_for(cookie)] = cookie;
@@ -356,13 +513,17 @@ Json CookieJar::renderer_state_for(const Url &url, double now) const {
 void CookieJar::merge_renderer_state(const Url &url, const Json &json, double now) {
   if (json.type != Json::Type::Array) return;
   std::lock_guard<std::mutex> lock(mutex_);
+  // What was stored keeps its server-set attributes: the renderer is not trusted to say what SameSite or
+  // partition a cookie has, only which script-visible cookies still exist.
+  std::map<std::string, StoredCookie> before;
   for (auto it = jar_.begin(); it != jar_.end();) {
     const StoredCookie &cookie = it->second;
     if (!cookie.http_only && domain_matches(cookie, url.host) &&
         path_matches(cookie, url.path) &&
-        (!cookie.secure || url.scheme == "https"))
+        (!cookie.secure || url.scheme == "https")) {
+      before[it->first] = cookie;
       it = jar_.erase(it);
-    else
+    } else
       ++it;
   }
   for (const Json &item : json.array) {
@@ -381,7 +542,19 @@ void CookieJar::merge_renderer_state(const Url &url, const Json &json, double no
         (cookie.secure && url.scheme != "https") ||
         (cookie.expires >= 0 && cookie.expires <= now))
       continue;
-    jar_[key_for(cookie)] = std::move(cookie);
+    const std::string key = key_for(cookie);
+    const auto known = before.find(key);
+    if (known != before.end()) {
+      cookie.created = known->second.created;
+      cookie.same_site = known->second.same_site;
+      cookie.partition = known->second.partition;
+    } else {
+      cookie.created = now;
+    }
+    if (!accept_locked(url, cookie, true, now)) continue;
+    const std::string domain = lower(cookie.domain);
+    jar_[key] = std::move(cookie);
+    evict_locked(domain);
   }
 }
 } // namespace pv
