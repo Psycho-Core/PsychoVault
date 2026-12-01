@@ -202,3 +202,15 @@ falling back. **Not yet seen on Windows with a real provider**: a report-only CI
 Only applies to my own stack (`--own-net` or the Performance switch) and takes effect after a restart; WinHTTP
 keeps using the system resolver. Not built: DoH over POST, response caching by TTL (the resolver's own TTL
 applies), ECS or padding.
+
+### DoH on Windows (run 46610626772, commit 842ab23)
+
+Both public resolvers worked through my own TLS: with `--doh-mode secure`, names were resolved via
+`https://cloudflare-dns.com/dns-query{?dns}` and again via `https://dns.google/dns-query{?dns}`, and then
+`https://example.com/` (577 bytes) and `https://www.wikipedia.org/` (122,259 bytes) were fetched from the addresses
+returned, each in 100-180 ms. The first Windows run of the DoH tests (46607521811) had failed one loopback test:
+Windows reports a refused loopback connection after about two seconds, and automatic mode asked a dead DoH server
+twice per name, which used the whole 6-second request limit before it could fall back to system DNS. Fixed by asking
+an unreachable server once and then leaving it alone for 30 seconds (unit-tested with a fake clock; secure mode
+fails at once in that window and never falls back to plain DNS). The 28-test loopback suite then passed on Windows
+(in 15.7 s there, because the dead-server cases wait out real timeouts; 5 s on Linux).
