@@ -1,7 +1,8 @@
 """P4/S112-S113: my own network stack against a real server on this machine. A small HTTP/1.1 server (keep-alive,
 chunked, gzip, deflate, redirects, a slow route) is started on a loopback port and pv-net fetches from it over
 real sockets. No internet is needed, so this runs everywhere; the live-internet run is a separate CI step."""
-import gzip, json, os, pathlib, subprocess, sys, threading, time, unittest, zlib
+import base64, gzip, json, os, pathlib, struct, subprocess, sys, threading, time, unittest, zlib
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -66,6 +67,27 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/slow":
             time.sleep(3)
             self.send(200, b"late")
+        elif path == "/slash":
+            self.send(301, b"", [("Location", "/slash/")])          # the server adds the trailing slash
+        elif path == "/slash/":
+            self.send(200, b"directory index", [("Content-Type", "text/plain")])
+        elif path == "/deep/dir/":
+            self.send(200, b"deep index", [("Content-Type", "text/plain")])
+        elif path == "/query-slash":
+            self.send(302, b"", [("Location", "/slash/?a=1&b=2")])
+        elif path == "/stall":
+            # Headers and ten bytes of a thousand-byte body, then nothing for a long time.
+            self.send_response(200); self.send_header("Content-Length", "1000"); self.end_headers()
+            self.wfile.write(b"0123456789"); self.wfile.flush()
+            time.sleep(20)
+        elif path == "/drip":
+            # One byte every 300 ms for ever: every read succeeds, so only the request's own deadline can end it.
+            self.send_response(200); self.send_header("Content-Length", "100000"); self.end_headers()
+            try:
+                for _ in range(1000):
+                    self.wfile.write(b"x"); self.wfile.flush(); time.sleep(0.3)
+            except OSError:
+                pass
         elif path == "/cached":
             self.send(200, b"cacheable body", [("Cache-Control", "max-age=60"), ("Content-Type", "text/plain"), ("ETag", '"c1"')])
         elif path == "/validated":
@@ -91,16 +113,58 @@ class Handler(BaseHTTPRequestHandler):
             self.send(404, b"unknown")
 
 
+def dns_name(wire, at):
+    labels = []
+    while wire[at]:
+        n = wire[at]
+        labels.append(wire[at + 1:at + 1 + n].decode())
+        at += 1 + n
+    return ".".join(labels), at + 1
+
+
+class DohHandler(BaseHTTPRequestHandler):
+    """A DNS-over-HTTPS server (RFC 8484, GET) that answers every name with 127.0.0.1 over A and no data over AAAA,
+    except missing.test, which does not exist."""
+    queries = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        data = urllib.parse.parse_qs(parsed.query).get("dns", [""])[0]
+        wire = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+        name, end = dns_name(wire, 12)
+        qtype = struct.unpack(">H", wire[end:end + 2])[0]
+        DohHandler.queries.append((name, qtype, self.headers.get("Accept", "")))
+        question = wire[12:end + 4]
+        if name == "missing.test":
+            body = struct.pack(">HHHHHH", 0, 0x8183, 1, 0, 0, 0) + question
+        elif qtype == 1:
+            body = struct.pack(">HHHHHH", 0, 0x8180, 1, 1, 0, 0) + question + b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + bytes([127, 0, 0, 1])
+        else:
+            body = struct.pack(">HHHHHH", 0, 0x8180, 1, 0, 0, 0) + question
+        self.send_response(200)
+        self.send_header("Content-Type", "application/dns-message")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class NetCli(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.doh = ThreadingHTTPServer(("127.0.0.1", 0), DohHandler)
+        cls.doh_port = cls.doh.server_address[1]
+        threading.Thread(target=cls.doh.serve_forever, daemon=True).start()
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.doh.shutdown()
 
     def fetch(self, path, *extra):
         url = f"http://127.0.0.1:{self.port}{path}"
@@ -139,6 +203,20 @@ class NetCli(unittest.TestCase):
         self.assertEqual(len(out["chain"]), 3)
         self.assertTrue(out["finalUrl"].endswith("/plain"))
 
+    def test_a_trailing_slash_is_kept_when_requesting_and_when_following(self):
+        # Servers canonicalise /dir to /dir/. Losing the slash turns that into an endless redirect.
+        (out,), code = self.fetch("/slash")
+        self.assertEqual((code, out["redirects"], out["status"]), (0, 1, 200))
+        self.assertTrue(out["finalUrl"].endswith("/slash/"), out["finalUrl"])
+        (direct,), code = self.fetch("/slash/")
+        self.assertEqual((code, direct["redirects"], direct["status"]), (0, 0, 200))
+        self.assertTrue(direct["finalUrl"].endswith("/slash/"), direct["finalUrl"])
+        (deep,), code = self.fetch("/deep/dir/")
+        self.assertEqual((code, deep["status"], deep["bodyBytes"]), (0, 200, len(b"deep index")))
+        (query,), code = self.fetch("/query-slash")
+        self.assertEqual(code, 0)
+        self.assertTrue(query["finalUrl"].endswith("/slash/?a=1&b=2") or query["finalUrl"].endswith("/slash/"), query["finalUrl"])
+
     def test_loops_and_blocked_schemes_fail_with_their_codes(self):
         (loop,), code = self.fetch("/loop")
         self.assertEqual((code, loop["errorCode"]), (1, "net.redirect-loop"))
@@ -165,6 +243,13 @@ class NetCli(unittest.TestCase):
         (out,), code = self.fetch("/slow", "--timeout-ms", "700")
         self.assertEqual((code, out["ok"], out["errorCode"]), (1, False, "net.timeout"))
         self.assertLess(time.time() - started, 2.9)
+
+    def test_a_body_that_stalls_or_drips_still_ends_at_the_time_limit(self):
+        for path in ("/stall", "/drip"):
+            started = time.time()
+            (out,), code = self.fetch(path, "--timeout-ms", "1500")
+            self.assertEqual((code, out["ok"], out["errorCode"]), (1, False, "net.timeout"), path)
+            self.assertLess(time.time() - started, 6, path)
 
     def test_nothing_is_listening(self):
         # Port 9 (discard) on loopback is closed on a normal machine; the refusal is named as a connect failure.
@@ -267,6 +352,36 @@ class NetCli(unittest.TestCase):
         plain = subprocess.run([str(NET), "--policy", "--twice", "--body-bytes", "100", url], capture_output=True, text=True, timeout=60)
         first, second = [json.loads(l) for l in plain.stdout.splitlines()]
         self.assertEqual((first["bodyPrefix"], second["cacheHits"]), ("for none", 1))
+
+    # ---- DNS over HTTPS: a name only the DoH server knows is reached through it, and secure mode never falls back.
+    def doh_fetch(self, mode, doh_port, url, *extra):
+        done = subprocess.run([str(NET), "--policy", "--doh-mode", mode, "--doh-template", f"http://127.0.0.1:{doh_port}/dns-query{{?dns}}", "--timeout-ms", "6000", *extra, url],
+                              capture_output=True, text=True, timeout=60)
+        return json.loads(done.stdout.splitlines()[0]), done.returncode
+
+    def test_doh_resolves_a_name_the_system_cannot(self):
+        DohHandler.queries.clear()
+        out, code = self.doh_fetch("secure", self.doh_port, f"http://app.doh-test.invalid:{self.port}/plain")
+        self.assertEqual((code, out["ok"], out["status"]), (0, True, 200), out)
+        asked = {(name, qtype) for name, qtype, accept in DohHandler.queries}
+        self.assertEqual(asked, {("app.doh-test.invalid", 1), ("app.doh-test.invalid", 28)})   # both families, by name
+        self.assertTrue(all(accept == "application/dns-message" for _, _, accept in DohHandler.queries))
+        # Without DoH the same name cannot be found (it is under .invalid).
+        done = subprocess.run([str(NET), "--policy", "--timeout-ms", "4000", f"http://app.doh-test.invalid:{self.port}/plain"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 1)
+
+    def test_doh_nxdomain_is_an_answer_and_is_not_retried_over_plain_dns(self):
+        out, code = self.doh_fetch("automatic", self.doh_port, f"http://missing.test:{self.port}/plain")
+        self.assertEqual((code, out["ok"]), (1, False))
+        self.assertIn("does not exist", out["error"])
+
+    def test_secure_mode_never_falls_back_but_automatic_does(self):
+        dead = 9   # nothing listens here, so the DoH server cannot be reached
+        out, code = self.doh_fetch("secure", dead, f"http://localhost:{self.port}/plain")
+        self.assertEqual((code, out["ok"]), (1, False), out)
+        self.assertIn("DoH server", out["error"])
+        out, code = self.doh_fetch("automatic", dead, f"http://localhost:{self.port}/plain")
+        self.assertEqual((code, out["ok"]), (0, True), out)
 
     def test_not_a_web_address(self):
         done = subprocess.run([str(NET), "ftp://example.com/"], capture_output=True, text=True, timeout=30)

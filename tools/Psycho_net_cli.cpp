@@ -5,7 +5,10 @@
 #include "../engine/Psycho_encoding.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
 #include "../platform/Psycho_redirect.hpp"
+#include <atomic>
 #include <chrono>
+#include <mutex>
+#include <thread>
 #include <cstdlib>
 #include <iostream>
 
@@ -33,10 +36,38 @@ std::string header(const HttpResponse &response, const char *name) {
 }
 } // namespace
 
+namespace {
+// A watchdog: if one URL takes far longer than its own time limit, say which one and where it was, then stop.
+// A fetch that cannot be bounded is a defect worth a line of output, not fifteen silent minutes.
+std::atomic<uint64_t> g_started{0};
+std::atomic<int> g_limit_ms{20000};
+std::string g_current_url;
+std::mutex g_url_mutex;
+void watchdog() {
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const uint64_t started = g_started.load();
+    if (!started) continue;
+    if (tick_ms() - started > uint64_t(g_limit_ms.load()) + 10000) {
+      std::string url;
+      { std::lock_guard<std::mutex> lock(g_url_mutex); url = g_current_url; }
+      Json out = Json::make_object();
+      out.set("url", url);
+      out.set("ok", false);
+      out.set("errorCode", "net.hang");
+      out.set("stage", std::string(net_stage()));
+      out.set("error", "no answer within the time limit plus ten seconds");
+      std::cout << out.dump() << std::endl;
+      std::_Exit(4);
+    }
+  }
+}
+} // namespace
+
 int main(int argc, char **argv) {
   int timeout_ms = 20000, max_redirects = 10, body_bytes = 0;
   bool twice = false, reload = false, policy_mode = false, dnt = false, strip_referrer = false, cookies = false;
-  std::string top_host;
+  std::string top_host, doh_mode = "off", doh_template;
   std::vector<std::string> blocked;
   std::vector<std::string> urls;
   for (int i = 1; i < argc; ++i) {
@@ -51,6 +82,8 @@ int main(int argc, char **argv) {
     else if (arg == "--strip-referrer") strip_referrer = true;
     else if (arg == "--cookies") cookies = true;
     else if (arg == "--reload") reload = true;
+    else if (arg == "--doh-mode" && i + 1 < argc) doh_mode = argv[++i];
+    else if (arg == "--doh-template" && i + 1 < argc) doh_template = argv[++i];
     else if (arg == "--no-cache") own_cache_enable(false);
     else if (arg == "--top-host" && i + 1 < argc) top_host = argv[++i];
     else if (arg == "--block-host" && i + 1 < argc) blocked.push_back(argv[++i]);
@@ -60,6 +93,7 @@ int main(int argc, char **argv) {
     std::cerr << "usage: pv-net [--timeout-ms N] [--max-redirects N] [--twice] [--body-bytes N] URL...\n";
     return 2;
   }
+  set_own_stack_dns(doh_mode, doh_template, true);   // a test tool: a loopback http template is allowed
   CookieJar jar;
   NetworkPolicy network_policy;
   network_policy.user_agent = "PsychoVault-net/0.1";
@@ -69,6 +103,8 @@ int main(int argc, char **argv) {
   network_policy.block_ads = !blocked.empty();  // the host list only applies while the blocker is on
   network_policy.top_level_host = top_host;
   if (cookies) network_policy.cookies = &jar;
+  g_limit_ms = timeout_ms;
+  std::thread(watchdog).detach();
   DnsResolver resolver(system_dns_seams());
   ConnectionPool pool(make_connector(resolver), [] { return tick_ms(); });
   HttpClient client(pool, [] { return tick_ms(); });
@@ -78,6 +114,8 @@ int main(int argc, char **argv) {
       Json out = Json::make_object();
       out.set("url", text);
       out.set("round", round + 1);
+      { std::lock_guard<std::mutex> lock(g_url_mutex); g_current_url = text; }
+      g_started = tick_ms();
       const auto parsed = parse_url(text);
       if (!parsed || !parsed->network()) {
         out.set("ok", false);
@@ -157,5 +195,6 @@ int main(int argc, char **argv) {
       std::cout << out.dump() << "\n";
     }
   }
+  g_started = 0;
   return failures ? 1 : 0;
 }

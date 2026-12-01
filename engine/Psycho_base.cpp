@@ -409,8 +409,14 @@ static std::string remove_dots(std::string_view path) {
       trailing = true;
       continue;
     }
-    if (!p.empty())
-      parts.push_back(p);
+    if (p.empty()) {
+      // An empty segment is "//" in the middle (dropped) or the end of a path that finished with "/". That final
+      // slash is part of the address: /dir and /dir/ are different resources, and relative links resolve against
+      // the directory only when the slash is there. A later real segment clears the flag again.
+      trailing = true;
+      continue;
+    }
+    parts.push_back(p);
     trailing = false;
   }
   std::string out = "/";

@@ -16,6 +16,8 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from Psycho_inventory import load_inventory  # noqa: E402
 INVENTORY = ROOT / "docs/reference/legacy-inventory.json"
 OUTPUT = ROOT / "runtime/settings/Psycho_settings_catalog.inc"
 
@@ -34,7 +36,7 @@ DEDICATED = {
 
 
 def rows():
-    inventory = json.loads(INVENTORY.read_text(encoding="utf-8"))
+    inventory = load_inventory()
     out = []
     for category in inventory["settingsCategories"]:
         for control in category["controls"]:

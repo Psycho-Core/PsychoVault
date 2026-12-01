@@ -2,6 +2,7 @@
 // and my HTTP framing. Nothing here resolves a hostname locally when a proxy is
 // meant to do it, and nothing here quietly connects direct when a tunnel fails.
 #include "Psycho_transport.hpp"
+#include <atomic>
 #include "../engine/Psycho_encoding.hpp"
 #include <ctime>
 
@@ -102,6 +103,24 @@ bool connect_with_timeout(intptr_t fd, const addrinfo *at, int timeout_ms) {
 }
 
 } // namespace
+
+namespace {
+std::atomic<const char *> g_stage{"idle"};
+} // namespace
+void net_stage(const char *stage) { g_stage.store(stage); }
+const char *net_stage() { return g_stage.load(); }
+
+void Socket::set_read_timeout(int milliseconds) {
+  if (fd_ < 0) return;
+  milliseconds = (std::max)(1, milliseconds);
+#ifdef _WIN32
+  DWORD limit = DWORD(milliseconds);
+  setsockopt(SOCKET(fd_), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&limit), sizeof limit);
+#else
+  timeval tv{milliseconds / 1000, (milliseconds % 1000) * 1000};
+  setsockopt(int(fd_), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+}
 
 Socket::~Socket() {
   close();
@@ -211,11 +230,11 @@ bool Socket::read_some(uint8_t *out, size_t capacity, size_t &got, std::string &
 #ifdef _WIN32
     int code = WSAGetLastError();
     error = code == WSAETIMEDOUT || code == WSAEWOULDBLOCK
-                ? "the server did not answer in time"
+                ? kReadTimedOut
                 : "the read from the connection failed (error " + std::to_string(code) + ")";
 #else
     error = errno == EAGAIN || errno == EWOULDBLOCK
-                ? "the server did not answer in time"
+                ? kReadTimedOut
                 : "the read from the connection failed (error " + std::to_string(errno) + ")";
 #endif
     return false;
@@ -484,6 +503,7 @@ bool http_exchange(Stream &stream, const HttpRequest &request, HttpResponse &res
 
   std::string buffer;
   size_t consumed = 0;
+  net_stage("reading the response head");
   // Interim answers (100 Continue, 103 Early Hints, ...) come before the real one and are not it.
   for (;;) {
    while (buffer.find("\r\n\r\n") == std::string::npos) {
@@ -517,6 +537,7 @@ bool http_exchange(Stream &stream, const HttpRequest &request, HttpResponse &res
    }
    break;
   }
+  net_stage("reading the response body");
   std::string rest = buffer.substr(consumed);
   const bool server_closes = lower(header_value(response, "Connection")).find("close") != std::string::npos ||
                              (response.minor_version == 0 &&

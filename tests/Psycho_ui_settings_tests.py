@@ -90,6 +90,12 @@ class SettingsPageTests(unittest.TestCase):
         ids_in_page = re.findall(r'\bid="([^"]+)"', PAGE)
         self.assertEqual(len(ids_in_page), len(set(ids_in_page)), "duplicate ids in the page")
 
+    def test_the_controls_psychovault_added_are_on_the_page_and_in_the_catalog(self):
+        # docs/Psycho_added-controls.json adds controls beyond the legacy capture; each must be on its page.
+        self.assertIn('id="ownNetwork"', PAGE)
+        catalog = (ROOT / "runtime/settings/Psycho_settings_catalog.inc").read_text(encoding="utf-8")
+        self.assertIn('{"ownNetwork", SettingKind::Bool', catalog)
+
     def test_selects_carry_the_inventory_options_and_default(self):
         defaults = INVENTORY["defaultSettings"]
         for category in INVENTORY["settingsCategories"]:

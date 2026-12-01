@@ -58,6 +58,7 @@ public:
   }
   // `role` names what is being dialled in an error ("my proxy" for a tunnel, "that server" for a site). A host
   // that is already a numeric address is dialled as it is, without any lookup.
+  void set_read_timeout(int milliseconds);
   bool connect_to(const std::string &host, int port, int timeout_ms, std::string &error,
                   const char *role = "my proxy");
   bool write_all(const uint8_t *data, size_t size, std::string &error);
@@ -73,9 +74,18 @@ private:
 };
 
 // A byte stream that may be a plain socket or TLS over one.
+// The exact text a timed-out read reports, so a caller can tell "nothing arrived yet" from a real failure.
+inline const char *const kReadTimedOut = "the server did not answer in time";
+
+// Where a request has got to, for a watchdog or a log: set by the layers as they go. The text must be a literal.
+void net_stage(const char *stage);
+const char *net_stage();
+
 class Stream {
 public:
   virtual ~Stream() = default;
+  // Shortens (or sets) how long one read may block. A stream that cannot do it ignores the request.
+  virtual void set_read_timeout(int /*milliseconds*/) {}
   virtual bool write_all(const uint8_t *data, size_t size, std::string &error) = 0;
   virtual bool read_some(uint8_t *out, size_t capacity, size_t &got, std::string &error) = 0;
   virtual bool alive() const = 0;
@@ -93,6 +103,7 @@ public:
   bool alive() const override {
     return socket_.open();
   }
+  void set_read_timeout(int milliseconds) override { socket_.set_read_timeout(milliseconds); }
 
 private:
   Socket socket_;
@@ -112,6 +123,9 @@ public:
   bool write_all(const uint8_t *data, size_t size, std::string &error) override;
   bool read_some(uint8_t *out, size_t capacity, size_t &got, std::string &error) override;
   bool alive() const override;
+  void set_read_timeout(int milliseconds) override {
+    if (under_) under_->set_read_timeout(milliseconds);
+  }
   // The certificate the far side presented, as I checked it.
   const std::string &peer_subject() const;
 

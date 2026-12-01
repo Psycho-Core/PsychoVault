@@ -27,8 +27,19 @@ public:
     return check(error) && inner_.write_all(data, size, error);
   }
   bool read_some(uint8_t *out, size_t capacity, size_t &got, std::string &error) override {
-    return check(error) && inner_.read_some(out, capacity, got, error);
+    // One blocking read never outlives the request: it waits at most a second at a time, and between waits the
+    // deadline and the cancel switch are looked at. A read that merely timed out is tried again until time is up.
+    for (;;) {
+      if (!check(error)) return false;
+      const int64_t left = int64_t(deadline_) - int64_t(now_());
+      inner_.set_read_timeout(int((std::min<int64_t>)(1000, (std::max<int64_t>)(1, left))));
+      error.clear();
+      if (inner_.read_some(out, capacity, got, error)) return true;
+      if (error != kReadTimedOut) return false;
+      error.clear();
+    }
   }
+  void set_read_timeout(int milliseconds) override { inner_.set_read_timeout(milliseconds); }
   bool alive() const override { return inner_.alive(); }
   const char *stopped = nullptr;  // "net.timeout" or "net.cancelled" once a guard has fired
 
@@ -183,7 +194,9 @@ FetchResult HttpClient::fetch(const FetchRequest &request) {
     wire.keep_alive = true;
     HttpResponse response;
     std::string exchange_error;
+    net_stage("sending the request");
     const bool ok = http_exchange(guarded, wire, response, exchange_error);
+    net_stage("between requests");
     if (ok) {
       result.ok = true;
       result.response = std::move(response);
@@ -221,6 +234,7 @@ ConnectionPool::Connector make_connector(DnsResolver &resolver) {
   return [&resolver](const PoolKey &key, int timeout_ms, std::string &error) -> std::unique_ptr<Stream> {
     std::vector<IpAddress> addresses;
     DnsFailure failure;
+    net_stage("looking up the name");
     if (!resolver.resolve(key.host, addresses, failure)) {
       error = failure.code + "|" + failure.message;
       return nullptr;
@@ -231,6 +245,7 @@ ConnectionPool::Connector make_connector(DnsResolver &resolver) {
       const auto &address = addresses[index];
       Socket socket;
       std::string attempt_error;
+      net_stage("connecting");
       // An address that does not answer must not use up the whole budget while others are still to try: every
       // address but the last gets a few seconds, the last gets whatever remains.
       const int attempt_ms = index + 1 < addresses.size() ? (std::min)(timeout_ms, 4000) : timeout_ms;
@@ -240,6 +255,7 @@ ConnectionPool::Connector make_connector(DnsResolver &resolver) {
       }
       auto base = std::make_unique<SocketStream>(std::move(socket));
       if (key.scheme != "https") return base;
+      net_stage("TLS handshake");
       auto tls = TlsStream::open(*base, key.host, attempt_error);
       if (!tls) {
         {

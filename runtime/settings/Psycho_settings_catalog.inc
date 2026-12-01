@@ -28,6 +28,7 @@
 {"sleepExclude", SettingKind::Lines, {}, true},
 {"netLimit", SettingKind::Choice, {"0", "64", "256", "1024", "5120"}, true},
 {"batteryAuto", SettingKind::Bool, {}, true},
+{"ownNetwork", SettingKind::Bool, {}, true},
 {"theme", SettingKind::Choice, {"midnight", "graphite", "forest", "plum", "ocean"}, true},
 {"accent", SettingKind::Choice, {"cyan", "red", "purple", "green", "orange", "pink", "gold", "teal", "indigo", "rose"}, true},
 {"hideSidebar", SettingKind::Bool, {}, true},

@@ -136,3 +136,81 @@ empty cache, which dies with it - by construction, not by test).
 
 Still open: a disk tier (nothing persists), cache size shown to the person, "Clear cached files" as its own action,
 `Cache-Control` extensions beyond the usual set, and range requests.
+
+## The 40-site run (Windows run 46583698932, commit 9c11c26) and the bug it found
+
+One fetch of each of 40 popular sites through my own stack on a GitHub-hosted Windows runner, with the minimal
+`pv-net` request headers (no cookie jar): **30 loaded**, 10 did not.
+
+- **2 were a real bug of mine, in the engine's URL code, present since early in the project:** `developer.mozilla.org`
+  and `docs.python.org/3/` ended in "keeps sending me back". The cause was `remove_dots` in `engine/Psycho_base.cpp`:
+  a flag that records "the path ended in a slash" was cleared by the empty segment that a final `/` produces, so
+  **every URL lost its trailing slash** (`/dir/` became `/dir`). A server that canonicalises `/dir` to `/dir/` then
+  looped, and relative links on a directory page resolved against the wrong directory. Fixed; 41 checks for the
+  RFC 3986 section 5.4 table plus the slash cases; the whole existing suite (5134 unit checks, 18 + 28 goldens, every
+  P2 contract and UI suite) still passes, so nothing had encoded the bug; a real-socket regression test pins it.
+- **6 answered 403** (reddit, nytimes, stackoverflow, npmjs, medium, ebay) and **2 never connected within 15 s**
+  (gnu.org, neverssl.com). I have **not** shown that these are the servers refusing a datacenter address or an unknown
+  program: that is the likely reading, since the other 30 worked with the same code, but I could not look from here
+  (this session's network blocks those hosts). A real browser sends a fuller set of headers than `pv-net` does, and
+  the browser's own user agent names itself honestly, so some sites may block it too. To check: the same sites with
+  the browser's headers, and from a non-datacenter address (a person's machine).
+- What the 30 show: HTTPS with gzip, redirects (up to 3 hops), keep-alive, both Wikipedia hosts, Google, GitHub,
+  Cloudflare, Amazon, YouTube, X, LinkedIn, Netflix, PayPal and others, each in 34-780 ms.
+
+## Re-run after the slash fix and the deadline change (Windows run 46593608938, commit 044e7f6)
+
+**32 of 40 loaded** (it was 30). `developer.mozilla.org` and `docs.python.org/3/` now load (the slash bug). The same
+8 as before did not: six 403s (reddit, nytimes, stackoverflow, npmjs, medium, ebay) and two connections that never
+completed in 15 s (gnu.org, neverssl.com). A control step now fetches those 8 with Windows' own `Invoke-WebRequest`
+from the same runner, to show whether this is the runner's address or the sites rather than my stack.
+
+**Open and unexplained:** the previous run of this step (46588201127) sat at `www.microsoft.com` until the job's own
+limit cancelled it, 15 minutes, though that site loaded in 122 ms in the run before and the run after. I could not
+reproduce it. Two changes guard against a repeat: reads wait at most a second at a time with the request's deadline
+checked between waits (tested against a server that stalls mid-body and one that drips a byte every 300 ms), and
+`pv-net` has a watchdog that, 10 seconds past a URL's limit, prints the URL and the stage it was in (name lookup,
+connecting, TLS handshake, sending, reading the head, reading the body) and exits. If the hang recurs, that line
+will say where.
+
+## Control result (Windows run 46595630823, commit 67795d5)
+
+The same 8 sites through Windows' own `Invoke-WebRequest`, from the same runner: **reddit, nytimes, stackoverflow,
+npmjs, medium and ebay answered 403, and gnu.org and neverssl.com timed out at 15 s** - exactly what my stack got.
+So those 8 failures are this runner's address (or those sites) and say nothing against my stack. The wide run
+loaded **32 of 40 again**, the same 32 as before the control step was added. On this runner, on this day, my stack
+and Windows' own client agree on all 40 sites. That is evidence of parity on a sample, not proof for the web:
+40 sites, one runner, one day, no logins, no WebSockets, no HTTP/2-only servers, no large downloads.
+
+## DNS over HTTPS (S100; Settings > Privacy "DNS over HTTPS" now does something)
+
+`platform/Psycho_doh.*`: the DNS wire format (queries, answers with compression pointers, CNAME chains, every
+error class), RFC 8484 GET requests, a template expander, and a lookup that runs in three modes. **Off:** system
+DNS. **Automatic:** DoH when a template is set, system DNS when it is not (I will not pick a third-party server
+for anyone), and system DNS when the DoH server cannot be reached; an NXDOMAIN from the server is an answer and is
+not retried. **Secure:** DoH only; an unreachable server is a failure, never a quiet fallback to plain DNS. The
+DoH server's own name is found by the system resolver (there is nothing else to ask). The template is validated
+when saved (https only, no spaces, only `{?dns}` or `{dns}`).
+
+Evidence: RFC 8484's own example query reproduced byte for byte; 16 independently built DNS packets (A, AAAA,
+CNAME chain, an address for an unrelated name, NXDOMAIN, SERVFAIL, no data, truncated, a query instead of an
+answer, wrong id, short, record overflowing the packet, a pointer loop, a reserved label type, class CH, a wrong
+record length) and truncation of a good answer at every length; mode, fallback and no-fallback rules with a fake
+server; and 3 real-socket tests where a name under `.invalid` (which no system resolver can find) is fetched
+through a loopback DoH server that the tests run, with secure mode refusing to fall back and automatic mode
+falling back. **Not yet seen on Windows with a real provider**: a report-only CI step asks Cloudflare and Google.
+Only applies to my own stack (`--own-net` or the Performance switch) and takes effect after a restart; WinHTTP
+keeps using the system resolver. Not built: DoH over POST, response caching by TTL (the resolver's own TTL
+applies), ECS or padding.
+
+### DoH on Windows (run 46610626772, commit 842ab23)
+
+Both public resolvers worked through my own TLS: with `--doh-mode secure`, names were resolved via
+`https://cloudflare-dns.com/dns-query{?dns}` and again via `https://dns.google/dns-query{?dns}`, and then
+`https://example.com/` (577 bytes) and `https://www.wikipedia.org/` (122,259 bytes) were fetched from the addresses
+returned, each in 100-180 ms. The first Windows run of the DoH tests (46607521811) had failed one loopback test:
+Windows reports a refused loopback connection after about two seconds, and automatic mode asked a dead DoH server
+twice per name, which used the whole 6-second request limit before it could fall back to system DNS. Fixed by asking
+an unreachable server once and then leaving it alone for 30 seconds (unit-tested with a fake clock; secure mode
+fails at once in that window and never falls back to plain DNS). The 28-test loopback suite then passed on Windows
+(in 15.7 s there, because the dead-server cases wait out real timeouts; 5 s on Linux).
