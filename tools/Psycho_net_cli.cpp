@@ -5,7 +5,10 @@
 #include "../engine/Psycho_encoding.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
 #include "../platform/Psycho_redirect.hpp"
+#include <atomic>
 #include <chrono>
+#include <mutex>
+#include <thread>
 #include <cstdlib>
 #include <iostream>
 
@@ -30,6 +33,34 @@ std::string header(const HttpResponse &response, const char *name) {
     if (n == wanted) return h.second;
   }
   return {};
+}
+} // namespace
+
+namespace {
+// A watchdog: if one URL takes far longer than its own time limit, say which one and where it was, then stop.
+// A fetch that cannot be bounded is a defect worth a line of output, not fifteen silent minutes.
+std::atomic<uint64_t> g_started{0};
+std::atomic<int> g_limit_ms{20000};
+std::string g_current_url;
+std::mutex g_url_mutex;
+void watchdog() {
+  for (;;) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const uint64_t started = g_started.load();
+    if (!started) continue;
+    if (tick_ms() - started > uint64_t(g_limit_ms.load()) + 10000) {
+      std::string url;
+      { std::lock_guard<std::mutex> lock(g_url_mutex); url = g_current_url; }
+      Json out = Json::make_object();
+      out.set("url", url);
+      out.set("ok", false);
+      out.set("errorCode", "net.hang");
+      out.set("stage", std::string(net_stage()));
+      out.set("error", "no answer within the time limit plus ten seconds");
+      std::cout << out.dump() << std::endl;
+      std::_Exit(4);
+    }
+  }
 }
 } // namespace
 
@@ -69,6 +100,8 @@ int main(int argc, char **argv) {
   network_policy.block_ads = !blocked.empty();  // the host list only applies while the blocker is on
   network_policy.top_level_host = top_host;
   if (cookies) network_policy.cookies = &jar;
+  g_limit_ms = timeout_ms;
+  std::thread(watchdog).detach();
   DnsResolver resolver(system_dns_seams());
   ConnectionPool pool(make_connector(resolver), [] { return tick_ms(); });
   HttpClient client(pool, [] { return tick_ms(); });
@@ -78,6 +111,8 @@ int main(int argc, char **argv) {
       Json out = Json::make_object();
       out.set("url", text);
       out.set("round", round + 1);
+      { std::lock_guard<std::mutex> lock(g_url_mutex); g_current_url = text; }
+      g_started = tick_ms();
       const auto parsed = parse_url(text);
       if (!parsed || !parsed->network()) {
         out.set("ok", false);
@@ -157,5 +192,6 @@ int main(int argc, char **argv) {
       std::cout << out.dump() << "\n";
     }
   }
+  g_started = 0;
   return failures ? 1 : 0;
 }

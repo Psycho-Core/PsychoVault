@@ -74,6 +74,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, b"deep index", [("Content-Type", "text/plain")])
         elif path == "/query-slash":
             self.send(302, b"", [("Location", "/slash/?a=1&b=2")])
+        elif path == "/stall":
+            # Headers and ten bytes of a thousand-byte body, then nothing for a long time.
+            self.send_response(200); self.send_header("Content-Length", "1000"); self.end_headers()
+            self.wfile.write(b"0123456789"); self.wfile.flush()
+            time.sleep(20)
+        elif path == "/drip":
+            # One byte every 300 ms for ever: every read succeeds, so only the request's own deadline can end it.
+            self.send_response(200); self.send_header("Content-Length", "100000"); self.end_headers()
+            try:
+                for _ in range(1000):
+                    self.wfile.write(b"x"); self.wfile.flush(); time.sleep(0.3)
+            except OSError:
+                pass
         elif path == "/cached":
             self.send(200, b"cacheable body", [("Cache-Control", "max-age=60"), ("Content-Type", "text/plain"), ("ETag", '"c1"')])
         elif path == "/validated":
@@ -187,6 +200,13 @@ class NetCli(unittest.TestCase):
         (out,), code = self.fetch("/slow", "--timeout-ms", "700")
         self.assertEqual((code, out["ok"], out["errorCode"]), (1, False, "net.timeout"))
         self.assertLess(time.time() - started, 2.9)
+
+    def test_a_body_that_stalls_or_drips_still_ends_at_the_time_limit(self):
+        for path in ("/stall", "/drip"):
+            started = time.time()
+            (out,), code = self.fetch(path, "--timeout-ms", "1500")
+            self.assertEqual((code, out["ok"], out["errorCode"]), (1, False, "net.timeout"), path)
+            self.assertLess(time.time() - started, 6, path)
 
     def test_nothing_is_listening(self):
         # Port 9 (discard) on loopback is closed on a normal machine; the refusal is named as a connect failure.
