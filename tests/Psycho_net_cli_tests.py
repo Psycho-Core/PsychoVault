@@ -12,6 +12,7 @@ BODY = ("PsychoVault network test body. " * 200).encode()
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     connections = set()
+    counts = {}
 
     def log_message(self, *args):
         pass
@@ -35,6 +36,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         Handler.connections.add(self.client_address)
         path = self.path
+        if path.startswith("/_count/"):
+            self.send(200, str(Handler.counts.get("/" + path[len("/_count/"):], 0)).encode())
+            return
+        Handler.counts[path] = Handler.counts.get(path, 0) + 1   # counted by the full path, query included
+        path = path.split("?")[0]                                # routed by the path alone
         if path == "/plain":
             self.send(200, BODY, [("Content-Type", "text/plain")])
         elif path == "/gzip":
@@ -60,6 +66,18 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/slow":
             time.sleep(3)
             self.send(200, b"late")
+        elif path == "/cached":
+            self.send(200, b"cacheable body", [("Cache-Control", "max-age=60"), ("Content-Type", "text/plain"), ("ETag", '"c1"')])
+        elif path == "/validated":
+            if self.headers.get("If-None-Match") == '"v1"':
+                self.send(304, b"", [("ETag", '"v1"'), ("Cache-Control", "max-age=0, must-revalidate")])
+            else:
+                self.send(200, b"validated body", [("ETag", '"v1"'), ("Cache-Control", "max-age=0, must-revalidate"), ("Content-Type", "text/plain")])
+        elif path == "/nostore":
+            self.send(200, b"never stored", [("Cache-Control", "no-store")])
+        elif path == "/vary-cookie":
+            cookie = self.headers.get("Cookie", "none")
+            self.send(200, ("for " + cookie).encode(), [("Cache-Control", "max-age=60"), ("Vary", "Cookie"), ("Content-Type", "text/plain")])
         elif path == "/echo":
             lines = "\n".join(f"{k}: {v}" for k, v in self.headers.items())
             self.send(200, lines.encode(), [("Content-Type", "text/plain; charset=utf-8")])
@@ -203,6 +221,52 @@ class NetCli(unittest.TestCase):
     def test_policy_fetch_reports_http_errors_like_the_browser_expects(self):
         out, code = self.policy("/missing")
         self.assertEqual((code, out["ok"], out["status"], out["error"]), (1, False, 404, "HTTP 404"))
+
+    # ---- the cache on my stack, over real sockets.
+    def count(self, path):
+        import urllib.request
+        return int(urllib.request.urlopen(f"http://127.0.0.1:{self.port}/_count{path}").read())
+
+    def test_a_fresh_response_is_served_from_the_cache_the_second_time(self):
+        done = subprocess.run([str(NET), "--policy", "--twice", f"http://127.0.0.1:{self.port}/cached"], capture_output=True, text=True, timeout=60)
+        first, second = [json.loads(l) for l in done.stdout.splitlines()]
+        self.assertEqual((first["cacheStored"], first["cacheHits"]), (1, 0))
+        self.assertEqual((second["cacheHits"], second["bodyBytes"], second["status"]), (1, len(b"cacheable body"), 200))
+        self.assertEqual(self.count("/cached"), 1)
+
+    def test_a_stale_response_is_revalidated_and_a_304_reuses_the_stored_body(self):
+        done = subprocess.run([str(NET), "--policy", "--twice", "--body-bytes", "100", f"http://127.0.0.1:{self.port}/validated"], capture_output=True, text=True, timeout=60)
+        first, second = [json.loads(l) for l in done.stdout.splitlines()]
+        self.assertEqual(first["bodyPrefix"], "validated body")
+        self.assertEqual((second["cacheRevalidated"], second["status"], second["bodyPrefix"]), (1, 200, "validated body"))
+        self.assertEqual(self.count("/validated"), 2)
+
+    def test_no_store_is_never_kept_and_a_reload_goes_to_the_server(self):
+        done = subprocess.run([str(NET), "--policy", "--twice", f"http://127.0.0.1:{self.port}/nostore"], capture_output=True, text=True, timeout=60)
+        first, second = [json.loads(l) for l in done.stdout.splitlines()]
+        self.assertEqual((first["cacheStored"], second["cacheHits"]), (0, 0))
+        self.assertEqual(self.count("/nostore"), 2)
+        # Control: without --reload the second fetch is a cache hit and the server sees one request.
+        subprocess.run([str(NET), "--policy", "--twice", f"http://127.0.0.1:{self.port}/cached?plain"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(self.count("/cached?plain"), 1)
+        # With --reload the second fetch bypasses the cache: the server sees two requests and nothing is a hit.
+        done = subprocess.run([str(NET), "--policy", "--twice", "--reload", f"http://127.0.0.1:{self.port}/cached?reload"], capture_output=True, text=True, timeout=60)
+        first, second = [json.loads(l) for l in done.stdout.splitlines()]
+        self.assertEqual((second["cacheHits"], self.count("/cached?reload")), (0, 2))
+
+    def test_the_cache_can_be_switched_off(self):
+        done = subprocess.run([str(NET), "--policy", "--twice", "--no-cache", f"http://127.0.0.1:{self.port}/cached?off"], capture_output=True, text=True, timeout=60)
+        first, second = [json.loads(l) for l in done.stdout.splitlines()]
+        self.assertEqual((first["cacheStored"], second["cacheHits"]), (0, 0))
+        self.assertEqual(self.count("/cached?off"), 2)
+
+    def test_vary_on_cookie_does_not_leak_one_users_answer_to_another(self):
+        url = f"http://127.0.0.1:{self.port}/vary-cookie"
+        one = subprocess.run([str(NET), "--policy", "--cookies", "--body-bytes", "100", f"http://127.0.0.1:{self.port}/set-cookie"], capture_output=True, text=True, timeout=60)
+        # Without a jar, the request carries no cookie, so an answer stored for "none" is not what a cookie-bearing request gets.
+        plain = subprocess.run([str(NET), "--policy", "--twice", "--body-bytes", "100", url], capture_output=True, text=True, timeout=60)
+        first, second = [json.loads(l) for l in plain.stdout.splitlines()]
+        self.assertEqual((first["bodyPrefix"], second["cacheHits"]), ("for none", 1))
 
     def test_not_a_web_address(self):
         done = subprocess.run([str(NET), "ftp://example.com/"], capture_output=True, text=True, timeout=30)

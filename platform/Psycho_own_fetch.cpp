@@ -16,6 +16,10 @@ std::atomic<uint64_t> g_requests{0};
 
 // One resolver, pool and client for the process, made on first use. They are safe to share between threads.
 struct Stack {
+  HttpCache cache;
+  std::mutex cache_mutex;
+  std::atomic<bool> cache_on{true};
+  std::atomic<uint64_t> hits{0}, revalidated{0}, stored{0};
   DnsResolver resolver{system_dns_seams()};
   ConnectionPool pool{make_connector(resolver), [] { return uint64_t(now_ms()); }};
   HttpClient client{pool, [] { return uint64_t(now_ms()); }};
@@ -55,7 +59,19 @@ std::string header_value(const HttpResponse &response, const char *name) {
 
 } // namespace
 
+thread_local bool t_bypass = false;
 void set_own_stack_enabled(bool enabled) { g_enabled = enabled; }
+void own_fetch_bypass_cache(bool bypass) { t_bypass = bypass; }
+void own_cache_enable(bool enabled) { stack().cache_on = enabled; }
+void own_cache_clear() {
+  std::lock_guard<std::mutex> lock(stack().cache_mutex);
+  stack().cache.clear();
+}
+OwnCacheStats own_cache_stats() {
+  Stack &s = stack();
+  std::lock_guard<std::mutex> lock(s.cache_mutex);
+  return {s.hits.load(), s.revalidated.load(), s.stored.load(), uint64_t(s.cache.entries()), uint64_t(s.cache.bytes())};
+}
 bool own_stack_enabled() { return g_enabled.load(); }
 uint64_t own_stack_requests() { return g_requests.load(); }
 
@@ -79,6 +95,44 @@ Resource own_fetch(const Url &initial, const NetworkPolicy &policy, const Reques
   if (policy.send_dnt) request.headers.emplace_back("DNT", "1");
   if (!options.body.empty())
     request.headers.emplace_back("Content-Type", options.content_type.empty() ? "application/x-www-form-urlencoded" : options.content_type);
+
+  // The cache is consulted for a plain GET (the common case), keyed by the page on top so one site cannot learn what
+  // another loaded. A fresh entry answers at once; a stale one with a validator is revalidated.
+  Stack &shared = stack();
+  const bool cacheable_request = shared.cache_on.load() && options.method == "GET" && options.body.empty();
+  CacheRequest cache_request;
+  CacheLookup cached;
+  if (cacheable_request) {
+    cache_request.method = "GET";
+    cache_request.url = initial;
+    cache_request.partition = policy.top_level_host.empty() ? cookie_site_of(initial.host) : cookie_site_of(policy.top_level_host);
+    // Vary is judged against the headers this request will carry; the ones that can differ are the content
+    // negotiation headers, which are fixed here, and the cookie header, which is added per hop below.
+    cache_request.headers = request.headers;
+    if (policy.cookies) {
+      const bool cross_site = !policy.top_level_host.empty() && lower(policy.top_level_host) != lower(initial.host);
+      const std::string jar = policy.cookies->header_for(initial, seconds_now(), cross_site, policy.block_third_party_cookies);
+      if (!jar.empty()) cache_request.headers.emplace_back("Cookie", jar);
+    }
+    if (t_bypass) cache_request.headers.emplace_back("Cache-Control", "no-cache");
+    {
+      std::lock_guard<std::mutex> lock(shared.cache_mutex);
+      cached = shared.cache.lookup(cache_request, seconds_now());
+    }
+    if (cached.decision == CacheDecision::Fresh || cached.decision == CacheDecision::ServeStaleRevalidate) {
+      ++shared.hits;
+      out.status = cached.entry.status;
+      for (const auto &h : cached.entry.headers) if (lower(h.first) == "content-type") out.mime = h.second;
+      out.bytes.assign(cached.entry.body.begin(), cached.entry.body.end());
+      out.text = legacy_decode(out.bytes);
+      out.ok = cached.entry.status < 400;
+      if (!out.ok) out.error = "HTTP " + std::to_string(cached.entry.status);
+      return out;
+    }
+    if (cached.decision == CacheDecision::Revalidate)
+      for (const auto &h : cached.conditional) request.headers.emplace_back(h.first, h.second);
+  }
+  HeaderList sent_headers;  // what the last request carried, for Vary when the answer is stored
 
   FollowOptions follow_options;
   follow_options.max_redirects = 5;
@@ -110,6 +164,7 @@ Resource own_fetch(const Url &initial, const NetworkPolicy &policy, const Reques
     return true;
   };
   follow_options.after_response = [&](const FetchRequest &r, const HttpResponse &response) {
+    sent_headers = r.headers;
     const Url hop = url_of(r);
     if (policy.cookies)
       for (const auto &h : response.headers)
@@ -129,6 +184,25 @@ Resource own_fetch(const Url &initial, const NetworkPolicy &policy, const Reques
     return out;
   }
   const HttpResponse &response = followed.last.response;
+  // A 304 to my conditional request: the stored answer is still good, refreshed by this reply's headers.
+  if (response.status == 304 && cacheable_request && cached.decision == CacheDecision::Revalidate) {
+    HttpResponse merged;
+    bool refreshed = false;
+    {
+      std::lock_guard<std::mutex> lock(shared.cache_mutex);
+      refreshed = shared.cache.refresh(cache_request, response, seconds_now(), seconds_now(), merged);
+    }
+    if (refreshed) {
+      ++shared.revalidated;
+      out.status = merged.status;
+      out.mime = header_value(merged, "Content-Type");
+      out.bytes = merged.bytes;
+      out.text = legacy_decode(out.bytes);
+      out.ok = merged.status < 400;
+      if (!out.ok) out.error = "HTTP " + std::to_string(merged.status);
+      return out;
+    }
+  }
   out.status = response.status;
   out.mime = header_value(response, "Content-Type");
   if (response.status >= 300 && response.status < 400) {
@@ -150,6 +224,21 @@ Resource own_fetch(const Url &initial, const NetworkPolicy &policy, const Reques
   }
   out.bytes.assign(body.begin(), body.end());
   out.text = legacy_decode(out.bytes);
+  // Keep a cacheable answer (the decoded body: the cache never holds an encoding I would have to undo later).
+  if (cacheable_request) {
+    CacheRequest store_request = cache_request;
+    const auto final_url = followed.final_url.empty() ? std::optional<Url>() : parse_url(followed.final_url);
+    store_request.url = final_url ? *final_url : initial;
+    store_request.headers = sent_headers;
+    HttpResponse to_store = response;
+    to_store.body = body;
+    bool kept = false;
+    {
+      std::lock_guard<std::mutex> lock(shared.cache_mutex);
+      kept = shared.cache.store(store_request, to_store, seconds_now(), seconds_now());
+    }
+    if (kept) ++shared.stored;
+  }
   if (response.status >= 400) {
     out.ok = false;
     out.error = "HTTP " + std::to_string(response.status);

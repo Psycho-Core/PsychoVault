@@ -430,6 +430,8 @@ struct Session {
   uint64_t generation = 0;
   std::string url;
   std::string start_error;
+  // A reload asks my own network stack not to answer from its cache, for everything this load fetches.
+  bool bypass_cache = false;
   NetworkPolicy policy;
   // This tab's filter counters. Only this thread writes them, so the deltas below
   // are exact rather than a snapshot of a shared number.
@@ -640,6 +642,7 @@ void Session::note(const FilterCounters &before, const Resource &result) {
   }
 }
 void Session::run() {
+  own_fetch_bypass_cache(bypass_cache);  // this thread belongs to this one load
   struct Finished {
     Session *session;
     ~Finished() { session->finished = true; }
@@ -1090,7 +1093,7 @@ struct Browser {
     line("Tabs", std::to_string(tabs.size()));
     line("Blocked requests", std::to_string(report ? report->blocked.load() : 0));
     line("Ad and tracker blocking", profile.block_ads ? "on" : "off");
-    line("Network", own_stack_enabled() ? "my own stack (" + std::to_string(own_stack_requests()) + " requests)" : "WinHTTP");
+    line("Network", own_stack_enabled() ? "my own stack (" + std::to_string(own_stack_requests()) + " requests, cache " + std::to_string(own_cache_stats().hits) + " hits / " + std::to_string(own_cache_stats().revalidated) + " revalidated / " + std::to_string(own_cache_stats().entries) + " kept)" : "WinHTTP");
     line("Vault", vault_service ? (vault_service->status().flag("exists") ? (vault_service->status().flag("locked") ? "locked" : "unlocked") : "none") : "unavailable");
     line("Proxy", profile.proxy.active() ? "set" : "none");
     line("History recording", profile.remember_history ? "on" : "off");
@@ -1104,7 +1107,7 @@ struct Browser {
       const std::string what = task.payload.str("what");
       if (what == "history") profile.clear_history();
       else if (what == "cookies") { cookies.clear(); profile.cookies = cookies.to_json(); }
-      else if (what == "siteData") { std::lock_guard<std::mutex> state_lock(profile_state_mutex); local_storage.clear_all(); }
+      else if (what == "siteData") { std::lock_guard<std::mutex> state_lock(profile_state_mutex); local_storage.clear_all(); own_cache_clear(); }
       else if (what == "tabs") { profile.session_tabs.clear(); profile.session_pinned.clear(); profile.session_muted.clear(); }
       else if (what == "downloads") downloads.clear_finished();
       else return true;
@@ -1586,6 +1589,7 @@ struct Browser {
       // clears history, cookies and the finished downloads.
       const std::string mode = profile.extra_settings.str("clearOnExit", "all");
       { std::lock_guard<std::mutex> state_lock(profile_state_mutex); local_storage.clear_all(); }
+      own_cache_clear();
       if (mode != "cache") {
         profile.clear_history();
         cookies.clear();
@@ -1999,6 +2003,13 @@ struct Browser {
   void navigate(const std::string &input, bool add_history = true) {
     navigate_in(active, input, add_history);
   }
+  // A reload goes to the server instead of the cache (my own network stack honours this; WinHTTP never cached).
+  bool pending_cache_bypass = false;
+  void reload_active() {
+    pending_cache_bypass = true;
+    navigate(current().url, false);
+    pending_cache_bypass = false;
+  }
   void navigate_in(int index, const std::string &input, bool add_history = true) {
     if (index < 0 || index >= int(tabs.size()))
       return;
@@ -2313,6 +2324,7 @@ struct Browser {
     session->color_scheme = profile.theme == "light" ? "light" : "dark";
     session->high_contrast = profile.high_contrast;
     tab.session = session;
+    session->bypass_cache = pending_cache_bypass;
     session->worker = std::thread([session] { session->run(); });
     if (index == active)
       status = "Loading " + target;
@@ -3452,7 +3464,7 @@ struct Browser {
       if (!target.empty()) navigate(target);
     } else if (method == "nav:back") back();
     else if (method == "nav:forward") forward();
-    else if (method == "nav:reload") navigate(current().url, false);
+    else if (method == "nav:reload") reload_active();
     else if (method == "nav:home") navigate("psychovault://newtab");
     else if (method == "win:minimize") ShowWindow(hwnd, SW_MINIMIZE);
     else if (method == "win:maximize") ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
@@ -4462,7 +4474,7 @@ struct Browser {
       close_tab(active);
       return true;
     } else if (command == "page.reload") {
-      navigate(current().url, false);
+      reload_active();
       return true;
     } else if (command == "bookmark.add") {
       profile.bookmark(current().title, current().url);
@@ -4956,7 +4968,7 @@ struct Browser {
     else if (id == "palette-mute") tab_set_muted(active, !current().muted);
     else if (id == "palette-back") back();
     else if (id == "palette-forward") forward();
-    else if (id == "palette-reload") navigate(current().url, false);
+    else if (id == "palette-reload") reload_active();
     else if (id == "palette-stop") stop();
     else if (id == "palette-home") navigate(profile.home_page);
     else if (id == "palette-bookmarks") { panel_bookmarks = true; panel_history = panel_downloads = panel_workspaces = false; panel_other.clear(); }
@@ -6215,6 +6227,7 @@ static LRESULT wndproc_inner(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         report.set("targetImageCount", double(target.images.size()));
         report.set("ownStack", own_stack_enabled());
         report.set("ownStackRequests", double(own_stack_requests()));
+        report.set("ownCacheStored", double(own_cache_stats().stored));
         report.set("appScreenshot", b->capture_path + ".app.png");
         report.set("fixtureScreenshot", b->capture_path);
         std::string report_error;

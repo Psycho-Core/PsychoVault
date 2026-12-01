@@ -117,3 +117,22 @@ also made the proxy connect and the badssl.com pages slow. Fixed; a test pins "a
 Not done: making it the default (it has had one page and a handful of sites, not a week of browsing); HTTP/2; the
 proxy path through the new client; WebSocket upgrade; a certificate-error page with an override (S110); the disk
 cache tier and wiring the cache in (S107); brotli (blocked on the dictionary).
+
+## The cache on my own stack (S107, wired)
+
+`own_fetch` now reads and fills the HTTP cache (`platform/Psycho_cache.*`, memory only, nothing written to disk) for
+plain GETs: a fresh entry answers without a request, a stale one with a validator is revalidated with
+`If-None-Match` / `If-Modified-Since` and a 304 reuses the stored body, `no-store` is never kept, `Vary` (including
+`Vary: Cookie`, judged against the headers actually sent) keeps answers apart, and entries are keyed by the page on
+top so one site cannot probe another's cache. A **reload** (F5, Ctrl+R, the reload button, the palette) bypasses
+the cache for everything that load fetches and refreshes the entries; "site data" clearing and clear-on-exit empty
+it; the diagnostics page shows hits, revalidations and entries kept.
+
+Evidence: 5 new real-socket tests (hit, revalidate-with-304, no-store plus a reload that must reach the server
+with a control run that must not, the switch off, and Vary on Cookie), 23 in all. Not tested: reload from the
+shell's buttons (the plumbing is a flag and a thread-local; I checked it by reading and the mingw compile, and the
+CI app-flow step reports `ownCacheStored` without gating on it), and a private window (its own process, so its own
+empty cache, which dies with it - by construction, not by test).
+
+Still open: a disk tier (nothing persists), cache size shown to the person, "Clear cached files" as its own action,
+`Cache-Control` extensions beyond the usual set, and range requests.

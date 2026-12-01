@@ -35,7 +35,7 @@ std::string header(const HttpResponse &response, const char *name) {
 
 int main(int argc, char **argv) {
   int timeout_ms = 20000, max_redirects = 10, body_bytes = 0;
-  bool twice = false, policy_mode = false, dnt = false, strip_referrer = false, cookies = false;
+  bool twice = false, reload = false, policy_mode = false, dnt = false, strip_referrer = false, cookies = false;
   std::string top_host;
   std::vector<std::string> blocked;
   std::vector<std::string> urls;
@@ -50,6 +50,8 @@ int main(int argc, char **argv) {
     else if (arg == "--dnt") dnt = true;
     else if (arg == "--strip-referrer") strip_referrer = true;
     else if (arg == "--cookies") cookies = true;
+    else if (arg == "--reload") reload = true;
+    else if (arg == "--no-cache") own_cache_enable(false);
     else if (arg == "--top-host" && i + 1 < argc) top_host = argv[++i];
     else if (arg == "--block-host" && i + 1 < argc) blocked.push_back(argv[++i]);
     else urls.push_back(arg);
@@ -87,6 +89,7 @@ int main(int argc, char **argv) {
       }
       if (policy_mode) {
         const uint64_t began = tick_ms();
+        own_fetch_bypass_cache(reload && round == 1);  // the second fetch is the reload
         Resource got = own_fetch(*parsed, network_policy, RequestOptions{}, timeout_ms, kMaxResourceBytes);
         out.set("policy", true);
         out.set("ms", double(tick_ms() - began));
@@ -96,6 +99,10 @@ int main(int argc, char **argv) {
         out.set("ok", got.ok);
         out.set("refused", got.refused);
         out.set("bodyBytes", double(got.bytes.size()));
+        const OwnCacheStats cache = own_cache_stats();
+        out.set("cacheHits", double(cache.hits));
+        out.set("cacheRevalidated", double(cache.revalidated));
+        out.set("cacheStored", double(cache.stored));
         if (!got.ok) { out.set("error", got.error); ++failures; }
         if (body_bytes > 0) out.set("bodyPrefix", got.text.substr(0, size_t(body_bytes)));
         std::cout << out.dump() << "\n";
