@@ -172,3 +172,12 @@ checked between waits (tested against a server that stalls mid-body and one that
 `pv-net` has a watchdog that, 10 seconds past a URL's limit, prints the URL and the stage it was in (name lookup,
 connecting, TLS handshake, sending, reading the head, reading the body) and exits. If the hang recurs, that line
 will say where.
+
+## Control result (Windows run 46595630823, commit 67795d5)
+
+The same 8 sites through Windows' own `Invoke-WebRequest`, from the same runner: **reddit, nytimes, stackoverflow,
+npmjs, medium and ebay answered 403, and gnu.org and neverssl.com timed out at 15 s** - exactly what my stack got.
+So those 8 failures are this runner's address (or those sites) and say nothing against my stack. The wide run
+loaded **32 of 40 again**, the same 32 as before the control step was added. On this runner, on this day, my stack
+and Windows' own client agree on all 40 sites. That is evidence of parity on a sample, not proof for the web:
+40 sites, one runner, one day, no logins, no WebSockets, no HTTP/2-only servers, no large downloads.
