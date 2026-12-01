@@ -60,6 +60,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/slow":
             time.sleep(3)
             self.send(200, b"late")
+        elif path == "/echo":
+            lines = "\n".join(f"{k}: {v}" for k, v in self.headers.items())
+            self.send(200, lines.encode(), [("Content-Type", "text/plain; charset=utf-8")])
+        elif path == "/set-cookie":
+            self.send(302, b"", [("Location", "/echo"), ("Set-Cookie", "session=abc123; Path=/"), ("Set-Cookie", "theme=dark; Path=/")])
+        elif path == "/cross":
+            self.send(302, b"", [("Location", f"http://localhost:{self.server.server_address[1]}/echo")])
         elif path == "/close":
             self.send(200, b"bye", [("Connection", "close")])
         else:
@@ -152,6 +159,46 @@ class NetCli(unittest.TestCase):
         out = json.loads(done.stdout.splitlines()[0])
         self.assertFalse(out["ok"])
         self.assertTrue(out["errorCode"].startswith("dns."), out)
+
+    # ---- the browser's own fetch (policy mode): cookies, referrer, Do-Not-Track and blocking on my stack.
+    def policy(self, path, *extra, host="127.0.0.1"):
+        done = subprocess.run([str(NET), "--policy", "--body-bytes", "4000", *extra, f"http://{host}:{self.port}{path}"], capture_output=True, text=True, timeout=60)
+        return json.loads(done.stdout.splitlines()[0]), done.returncode
+
+    def test_policy_fetch_sends_the_headers_the_policy_asks_for(self):
+        out, code = self.policy("/echo", "--dnt")
+        self.assertEqual(code, 0)
+        text = out["bodyPrefix"]
+        self.assertIn("DNT: 1", text)
+        self.assertIn("User-Agent: PsychoVault-net/0.1", text)
+        self.assertIn("Accept-Encoding: gzip, deflate", text)
+        self.assertIn(f"Referer: http://127.0.0.1:{self.port}/", text)
+
+    def test_policy_fetch_can_strip_the_referrer_and_leave_dnt_off(self):
+        out, _ = self.policy("/echo", "--strip-referrer")
+        self.assertNotIn("Referer", out["bodyPrefix"])
+        self.assertNotIn("DNT", out["bodyPrefix"])
+
+    def test_policy_fetch_keeps_cookies_set_on_a_redirect_and_sends_them_on_the_next_hop(self):
+        out, code = self.policy("/set-cookie", "--cookies")
+        self.assertEqual(code, 0)
+        self.assertTrue(out["finalUrl"].endswith("/echo"))
+        self.assertIn("Cookie: session=abc123; theme=dark", out["bodyPrefix"].replace("theme=dark; session=abc123", "session=abc123; theme=dark"))
+        # With no jar attached, nothing is stored or sent.
+        none, _ = self.policy("/set-cookie")
+        self.assertNotIn("Cookie:", none["bodyPrefix"])
+
+    def test_policy_fetch_refuses_a_blocked_host_even_in_the_middle_of_a_redirect(self):
+        out, code = self.policy("/cross", "--block-host", "localhost")
+        self.assertEqual(code, 1)
+        self.assertFalse(out["ok"])
+        self.assertTrue(out["refused"])
+        open_out, open_code = self.policy("/cross")
+        self.assertEqual(open_code, 0)
+
+    def test_policy_fetch_reports_http_errors_like_the_browser_expects(self):
+        out, code = self.policy("/missing")
+        self.assertEqual((code, out["ok"], out["status"], out["error"]), (1, False, 404, "HTTP 404"))
 
     def test_not_a_web_address(self):
         done = subprocess.run([str(NET), "ftp://example.com/"], capture_output=True, text=True, timeout=30)

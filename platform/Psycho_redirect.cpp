@@ -68,6 +68,15 @@ FollowResult follow(HttpClient &client, const FetchRequest &start, const FollowO
   bool sent_credentials = false, asked = false;
   std::string remembered_user, remembered_pass;
   for (;;) {
+    if (options.before_request) {
+      std::string code, message;
+      if (!options.before_request(request, code, message)) {
+        result.error_code = code.empty() ? "net.blocked" : code;
+        result.error = message;
+        result.last = FetchResult{};
+        return result;
+      }
+    }
     const Url here = url_of(request);
     const std::string where = here.href(false);
     result.chain.push_back(where);
@@ -78,6 +87,7 @@ FollowResult follow(HttpClient &client, const FetchRequest &start, const FollowO
       return result;
     }
     result.last = client.fetch(request);
+    if (result.last.ok && options.after_response) options.after_response(request, result.last.response);
     if (!result.last.ok) {
       result.error_code = result.last.error_code;
       result.error = result.last.error;

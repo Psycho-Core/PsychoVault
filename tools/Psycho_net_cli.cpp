@@ -3,6 +3,7 @@
 // per URL, so a run can be recorded, compared and replayed. It never reads or writes a profile.
 //   pv-net [--timeout-ms N] [--max-redirects N] [--twice] [--body-bytes N] URL...
 #include "../engine/Psycho_encoding.hpp"
+#include "../platform/Psycho_own_fetch.hpp"
 #include "../platform/Psycho_redirect.hpp"
 #include <chrono>
 #include <cstdlib>
@@ -34,7 +35,9 @@ std::string header(const HttpResponse &response, const char *name) {
 
 int main(int argc, char **argv) {
   int timeout_ms = 20000, max_redirects = 10, body_bytes = 0;
-  bool twice = false;
+  bool twice = false, policy_mode = false, dnt = false, strip_referrer = false, cookies = false;
+  std::string top_host;
+  std::vector<std::string> blocked;
   std::vector<std::string> urls;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -42,12 +45,28 @@ int main(int argc, char **argv) {
     else if (arg == "--max-redirects" && i + 1 < argc) max_redirects = std::atoi(argv[++i]);
     else if (arg == "--body-bytes" && i + 1 < argc) body_bytes = std::atoi(argv[++i]);
     else if (arg == "--twice") twice = true;
+    // Policy mode: the browser's own fetch (browser rules, a cookie jar, referrer, DNT, blocking) on my stack.
+    else if (arg == "--policy") policy_mode = true;
+    else if (arg == "--dnt") dnt = true;
+    else if (arg == "--strip-referrer") strip_referrer = true;
+    else if (arg == "--cookies") cookies = true;
+    else if (arg == "--top-host" && i + 1 < argc) top_host = argv[++i];
+    else if (arg == "--block-host" && i + 1 < argc) blocked.push_back(argv[++i]);
     else urls.push_back(arg);
   }
   if (urls.empty()) {
     std::cerr << "usage: pv-net [--timeout-ms N] [--max-redirects N] [--twice] [--body-bytes N] URL...\n";
     return 2;
   }
+  CookieJar jar;
+  NetworkPolicy network_policy;
+  network_policy.user_agent = "PsychoVault-net/0.1";
+  network_policy.send_dnt = dnt;
+  network_policy.strip_referrer = strip_referrer;
+  network_policy.blocked_hosts = blocked;
+  network_policy.block_ads = !blocked.empty();  // the host list only applies while the blocker is on
+  network_policy.top_level_host = top_host;
+  if (cookies) network_policy.cookies = &jar;
   DnsResolver resolver(system_dns_seams());
   ConnectionPool pool(make_connector(resolver), [] { return tick_ms(); });
   HttpClient client(pool, [] { return tick_ms(); });
@@ -64,6 +83,22 @@ int main(int argc, char **argv) {
         out.set("error", "not an http or https address");
         std::cout << out.dump() << "\n";
         ++failures;
+        continue;
+      }
+      if (policy_mode) {
+        const uint64_t began = tick_ms();
+        Resource got = own_fetch(*parsed, network_policy, RequestOptions{}, timeout_ms, kMaxResourceBytes);
+        out.set("policy", true);
+        out.set("ms", double(tick_ms() - began));
+        out.set("finalUrl", got.url);
+        out.set("status", got.status);
+        out.set("mime", got.mime);
+        out.set("ok", got.ok);
+        out.set("refused", got.refused);
+        out.set("bodyBytes", double(got.bytes.size()));
+        if (!got.ok) { out.set("error", got.error); ++failures; }
+        if (body_bytes > 0) out.set("bodyPrefix", got.text.substr(0, size_t(body_bytes)));
+        std::cout << out.dump() << "\n";
         continue;
       }
       FetchRequest request;

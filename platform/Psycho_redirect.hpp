@@ -28,6 +28,12 @@ struct FollowOptions {
   std::function<std::string()> cnonce = {};
   // Basic sends the password in the clear. Over http that needs an explicit yes.
   bool allow_basic_over_http = false;
+  // Called before every request in the chain, the first included. It may change the request (cookies, a
+  // referrer, an upgrade to https) or refuse it by returning false with a code and a message.
+  std::function<bool(FetchRequest &, std::string &code, std::string &message)> before_request = {};
+  // Called with every answer, including each redirect's, before anything is decided about it (Set-Cookie and
+  // Strict-Transport-Security must be read from a 302 as much as from a 200).
+  std::function<void(const FetchRequest &, const HttpResponse &)> after_response = {};
 };
 
 struct FollowResult {

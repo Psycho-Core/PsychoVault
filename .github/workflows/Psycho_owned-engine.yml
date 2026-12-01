@@ -385,6 +385,52 @@ jobs:
             Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
           }
 
+      - name: Exercise the same app flow with my own network stack (--own-net)
+        id: s045_own_net
+        shell: pwsh
+        run: |
+          $smokeProfile = Join-Path $env:GITHUB_WORKSPACE 'build/s045-own-net-profile'
+          Remove-Item -Recurse -Force $smokeProfile -ErrorAction SilentlyContinue
+          $server = Start-Process python -ArgumentList '-m','http.server','8768','--directory','tests/fixtures' -PassThru -WindowStyle Hidden
+          try {
+            Start-Sleep -Seconds 1
+            New-Item -ItemType Directory -Force build/captures | Out-Null
+            $appProcess = Start-Process -FilePath '.\build\PsychoVault.exe' -ArgumentList @('--own-net','--smoke','--expect-image','--smoke-bridge-url','http://127.0.0.1:8768/Psycho_browser-smoke.html','--capture','build/captures/s045-own-net.png','--profile',$smokeProfile) -PassThru
+            if (-not $appProcess.WaitForExit(120000)) {
+              try { $appProcess.Kill($true) } catch {}
+              $appProcess.WaitForExit()
+              $flowExit = 99
+            } else { $flowExit = $appProcess.ExitCode }
+            $consoleDetail = "OWNNET app exit code: $flowExit"
+            $consoleDetail | Set-Content build/captures/s045-own-net-console.txt -Encoding utf8
+            Write-Host $consoleDetail
+            if ($flowExit -ne 0) {
+              $detail = $consoleDetail
+              if (Test-Path build/captures/s045-own-net.png.flow.json) {
+                $failedReport = Get-Content build/captures/s045-own-net.png.flow.json -Raw | ConvertFrom-Json
+                $detail += ' ' + ($failedReport | ConvertTo-Json -Compress)
+              }
+              Write-Host "::error file=.github/workflows/Psycho_owned-engine.yml,line=90,title=OWNNETFlowFailure::$detail"
+              throw "OWNNET same-app bridge smoke exited $flowExit"
+            }
+            if (-not (Test-Path build/captures/s045-own-net.png.flow.json)) {
+              $detail = $consoleDetail
+              Write-Host "::error file=.github/workflows/Psycho_owned-engine.yml,line=90,title=OWNNETFlowReportMissing::$detail"
+              throw 'OWNNET same-app flow report was not written'
+            }
+            $report = Get-Content build/captures/s045-own-net.png.flow.json -Raw | ConvertFrom-Json
+            $detail = $report | ConvertTo-Json -Compress
+            Write-Host "::warning file=.github/workflows/Psycho_owned-engine.yml,line=90,title=OWNNETFlowReport::$detail"
+            if ($report.result -ne 'passed') { Write-Host "::error file=.github/workflows/Psycho_owned-engine.yml,line=90,title=OWNNETFlowResult::$detail"; throw "OWNNET same-app flow did not pass: $($report.reason)" }
+            if (($report.sourceUrl -ne 'psychovault://newtab' -and $report.sourceUrl -ne 'psychovault://newtab/') -or -not $report.sourceTabRetained -or $report.tabCount -lt 2) { Write-Host "::error file=.github/workflows/Psycho_owned-engine.yml,line=90,title=OWNNETSourceGate::$detail"; throw 'OWNNET app tab was not retained alongside the fetched page' }
+            if ($report.actualUrl -ne 'http://127.0.0.1:8768/Psycho_browser-smoke.html' -or -not $report.targetRendererReady -or $report.targetImageCount -lt 1) { Write-Host "::error file=.github/workflows/Psycho_owned-engine.yml,line=90,title=OWNNETRenderGate::$detail"; throw 'OWNNET address bridge did not render the expected page and image' }
+            if (-not (Test-Path build/captures/s045-own-net.png.app.png)) { Write-Host '::error file=.github/workflows/Psycho_owned-engine.yml,line=90,title=OWNNETAppCaptureMissing::'; throw 'OWNNET app-page capture is missing' }
+            if (-not (Test-Path build/captures/s045-own-net.png)) { Write-Host '::error file=.github/workflows/Psycho_owned-engine.yml,line=90,title=OWNNETFixtureCaptureMissing::'; throw 'OWNNET fetched-page capture is missing' }
+            Get-Content build/captures/s045-own-net.png.flow.json
+          } finally {
+            Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
+          }
+
       - name: Prove my single executable launches an isolated renderer child
         shell: pwsh
         run: |

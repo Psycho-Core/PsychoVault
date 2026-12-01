@@ -17,6 +17,7 @@
 #include "../runtime/settings/Psycho_settings.hpp"
 #include "../runtime/vault/Psycho_vault_service.hpp"
 #include "../runtime/apphost/Psycho_apphost.hpp"
+#include "../platform/Psycho_own_fetch.hpp"
 #include "../runtime/diagnostics/Psycho_diagnostics_page.hpp"
 #include "../runtime/content/Psycho_content.hpp"
 #include "../runtime/crash/Psycho_crash.hpp"
@@ -6706,6 +6707,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
   b.smoke_settings = command.smoke_settings;
   // The engine-rendered frame is the browser's chrome. The older smokes drive the page alone, so they
   // keep it off unless they ask for it; --no-chrome turns it off for debugging.
+  if (command.own_net) set_own_stack_enabled(true);
   if (!command.no_chrome && (command.chrome || !command.smoke || command.smoke_settings)) b.enable_chrome();
   b.start_tick = GetTickCount();
   if (smoke && !capture.empty() && (command.smoke_chrome || command.smoke_settings)) {
