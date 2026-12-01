@@ -14,6 +14,7 @@
 #include "../platform/Psycho_redirect.hpp"
 #include "../platform/Psycho_net_errors.hpp"
 #include "../engine/Psycho_headers.hpp"
+#include "../platform/Psycho_cache.hpp"
 #include <deque>
 #include "../platform/Psycho_vault.hpp"
 #include "../platform/Psycho_spell.hpp"
@@ -3189,6 +3190,147 @@ int main() {
       pool.close_all();
       auto none = client.fetch(get);
       CHECK(!none.ok && none.error_code == "net.connect");
+    }
+  }
+  // ---- P4/S107: the HTTP cache (RFC 9111, private cache).
+  {
+    auto u = [](const char *text) { return *parse_url(text); };
+    CHECK(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT") == 784111777 && parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT") == 784111777 &&
+          parse_http_date("Sun Nov  6 08:49:37 1994") == 784111777);
+    CHECK(parse_http_date("") == -1 && parse_http_date("yesterday") == -1 && parse_http_date("Sun, 32 Nov 1994 08:49:37 GMT") == -1 && parse_http_date("Sun, 06 Nov 1994 25:00:00 GMT") == -1);
+    const double T = 1000000000.0;   // an arbitrary "now"; the Date headers below are relative to it via helper
+    auto date = [](double seconds) {
+      const long long days = (long long)(seconds / 86400);
+      const double secs = seconds - days * 86400.0;
+      // civil-from-days for a test helper
+      long long z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
+      unsigned doe = unsigned(z - era * 146097), yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+      long long y = (long long)yoe + era * 400;
+      unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153, d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+      y += m <= 2;
+      static const char *mn[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+      char buffer[64];
+      std::snprintf(buffer, sizeof buffer, "Mon, %02u %s %lld %02d:%02d:%02d GMT", d, mn[m - 1], y, int(secs / 3600), int(std::fmod(secs, 3600) / 60), int(std::fmod(secs, 60)));
+      return std::string(buffer);
+    };
+    CHECK(parse_http_date(date(T)) == T);
+    auto request = [&](const char *url, HeaderList headers = {}, const char *partition = "top.test") {
+      CacheRequest r; r.url = u(url); r.headers = std::move(headers); r.partition = partition; return r;
+    };
+    auto response = [&](int status, HeaderList headers, const std::string &body = "body") {
+      HttpResponse r; r.status = status; r.reason = "X"; r.headers = std::move(headers); r.body = body; return r;
+    };
+    {  // Freshness by max-age, then staleness with and without a validator.
+      HttpCache cache;
+      CHECK(cache.store(request("https://a.test/x"), response(200, {{"Cache-Control", "max-age=60"}, {"Date", date(T)}, {"ETag", "\"v1\""}}), T, T));
+      auto hit = cache.lookup(request("https://a.test/x"), T + 30);
+      CHECK(hit.decision == CacheDecision::Fresh && hit.entry.body == "body" && hit.age_seconds == 30 && hit.lifetime_seconds == 60);
+      auto stale = cache.lookup(request("https://a.test/x"), T + 61);
+      CHECK(stale.decision == CacheDecision::Revalidate && stale.conditional.size() == 1 && stale.conditional[0].first == "If-None-Match" && stale.conditional[0].second == "\"v1\"");
+      CHECK(cache.store(request("https://a.test/novalidator"), response(200, {{"Cache-Control", "max-age=10"}, {"Date", date(T)}}), T, T));
+      CHECK(cache.lookup(request("https://a.test/novalidator"), T + 11).decision == CacheDecision::Miss);
+      CHECK(cache.lookup(request("https://a.test/never-stored"), T).decision == CacheDecision::Miss);
+      CHECK(cache.lookup(request("https://a.test/x"), T + 1).decision == CacheDecision::Fresh);
+      CHECK(cache.lookup(request("https://a.test/x", {}, "other.test"), T + 1).decision == CacheDecision::Miss);   // another top-level site: another cache
+    }
+    {  // What is never stored, and what is stored but always revalidated.
+      HttpCache cache;
+      CHECK(!cache.store(request("https://a.test/1"), response(200, {{"Cache-Control", "no-store"}, {"ETag", "x"}}), T, T));
+      CHECK(!cache.store(request("https://a.test/2", {{"Cache-Control", "no-store"}}), response(200, {{"Cache-Control", "max-age=60"}}), T, T));
+      CHECK(!cache.store(request("https://a.test/3"), response(200, {{"Cache-Control", "max-age=60"}, {"Vary", "*"}}), T, T));
+      CHECK(!cache.store(request("https://a.test/4"), response(500, {{"Cache-Control", "max-age=60"}}), T, T));
+      CHECK(!cache.store(request("https://a.test/5"), response(206, {{"Cache-Control", "max-age=60"}}), T, T));
+      CHECK(!cache.store(request("https://a.test/6"), response(200, {}), T, T));                                      // nothing to reuse it by
+      CacheRequest post = request("https://a.test/7"); post.method = "POST";
+      CHECK(!cache.store(post, response(200, {{"Cache-Control", "max-age=60"}}), T, T));
+      CHECK(cache.store(request("https://a.test/8"), response(200, {{"Cache-Control", "no-cache"}, {"ETag", "e"}}), T, T) &&
+            cache.lookup(request("https://a.test/8"), T + 1).decision == CacheDecision::Revalidate);
+      CHECK(cache.store(request("https://a.test/9"), response(200, {{"Cache-Control", "private, max-age=60"}}), T, T) && cache.lookup(request("https://a.test/9"), T + 1).decision == CacheDecision::Fresh);
+      CHECK(!cache.store(request("https://a.test/10"), response(302, {}), T, T) && cache.store(request("https://a.test/10"), response(302, {{"Cache-Control", "max-age=60"}}), T, T));
+      CHECK(cache.store(request("https://a.test/11"), response(404, {{"Cache-Control", "max-age=60"}}), T, T) && cache.store(request("https://a.test/12"), response(301, {{"Cache-Control", "max-age=60"}}), T, T));
+    }
+    {  // Expires, an invalid Expires, and heuristic freshness from Last-Modified.
+      HttpCache cache;
+      cache.store(request("https://a.test/e"), response(200, {{"Date", date(T)}, {"Expires", date(T + 100)}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/e"), T + 99).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/e"), T + 101).decision == CacheDecision::Miss);
+      cache.store(request("https://a.test/bad"), response(200, {{"Date", date(T)}, {"Expires", "0"}, {"ETag", "e"}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/bad"), T + 1).decision == CacheDecision::Revalidate);   // "0" means already expired
+      cache.store(request("https://a.test/maxwins"), response(200, {{"Date", date(T)}, {"Expires", date(T + 1000)}, {"Cache-Control", "max-age=5"}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/maxwins"), T + 6).decision == CacheDecision::Miss);        // max-age beats Expires
+      cache.store(request("https://a.test/h2"), response(200, {{"Date", date(T)}, {"Last-Modified", date(T - 2 * 86400.0)}}), T, T);   // 10% of 2 days = 4.8 h
+      CHECK(cache.lookup(request("https://a.test/h2"), T + 4.7 * 3600).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/h2"), T + 4.9 * 3600).decision == CacheDecision::Revalidate);
+      cache.store(request("https://a.test/h100"), response(200, {{"Date", date(T)}, {"Last-Modified", date(T - 100 * 86400.0)}}), T, T);  // capped at a day
+      CHECK(cache.lookup(request("https://a.test/h100"), T + 86000).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/h100"), T + 87000).decision == CacheDecision::Revalidate);
+      cache.store(request("https://a.test/age"), response(200, {{"Date", date(T)}, {"Cache-Control", "max-age=60"}, {"Age", "50"}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/age"), T + 5).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/age"), T + 11).decision == CacheDecision::Miss);
+    }
+    {  // Vary keeps one answer per combination.
+      HttpCache cache;
+      cache.store(request("https://a.test/v", {{"Accept-Language", "en"}}), response(200, {{"Cache-Control", "max-age=60"}, {"Vary", "Accept-Language"}}, "english"), T, T);
+      cache.store(request("https://a.test/v", {{"Accept-Language", "de"}}), response(200, {{"Cache-Control", "max-age=60"}, {"Vary", "Accept-Language"}}, "deutsch"), T, T);
+      CHECK(cache.entries() == 2);
+      CHECK(cache.lookup(request("https://a.test/v", {{"Accept-Language", "de"}}), T + 1).entry.body == "deutsch" && cache.lookup(request("https://a.test/v", {{"Accept-Language", "en"}}), T + 1).entry.body == "english");
+      CHECK(cache.lookup(request("https://a.test/v", {{"Accept-Language", "fr"}}), T + 1).decision == CacheDecision::Miss && cache.lookup(request("https://a.test/v"), T + 1).decision == CacheDecision::Miss);
+      cache.store(request("https://a.test/v", {{"Accept-Language", "en"}}), response(200, {{"Cache-Control", "max-age=60"}, {"Vary", "accept-language"}}, "english v2"), T, T);
+      CHECK(cache.entries() == 2 && cache.lookup(request("https://a.test/v", {{"accept-language", "en"}}), T + 1).entry.body == "english v2");
+    }
+    {  // Request directives, stale-while-revalidate, must-revalidate.
+      HttpCache cache;
+      cache.store(request("https://a.test/d"), response(200, {{"Date", date(T)}, {"Cache-Control", "max-age=100"}, {"ETag", "e"}}), T, T);
+      auto at = [&](HeaderList headers, double now) { return cache.lookup(request("https://a.test/d", std::move(headers)), now).decision; };
+      CHECK(at({}, T + 50) == CacheDecision::Fresh && at({{"Cache-Control", "max-age=10"}}, T + 50) == CacheDecision::Revalidate && at({{"Cache-Control", "max-age=60"}}, T + 50) == CacheDecision::Fresh);
+      CHECK(at({{"Cache-Control", "no-cache"}}, T + 50) == CacheDecision::Revalidate && at({{"Pragma", "no-cache"}}, T + 50) == CacheDecision::Revalidate);
+      CHECK(at({{"Cache-Control", "min-fresh=60"}}, T + 50) == CacheDecision::Revalidate && at({{"Cache-Control", "min-fresh=20"}}, T + 50) == CacheDecision::Fresh);
+      CHECK(at({{"Cache-Control", "max-stale=30"}}, T + 120) == CacheDecision::Fresh && at({{"Cache-Control", "max-stale=10"}}, T + 120) == CacheDecision::Revalidate && at({{"Cache-Control", "max-stale"}}, T + 5000) == CacheDecision::Fresh);
+      CHECK(at({{"Cache-Control", "no-store"}}, T + 50) == CacheDecision::Miss);
+      cache.store(request("https://a.test/mr"), response(200, {{"Date", date(T)}, {"Cache-Control", "max-age=10, must-revalidate"}, {"ETag", "e"}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/mr", {{"Cache-Control", "max-stale"}}), T + 60).decision == CacheDecision::Revalidate);   // max-stale cannot override it
+      cache.store(request("https://a.test/swr"), response(200, {{"Date", date(T)}, {"Cache-Control", "max-age=10, stale-while-revalidate=30"}, {"ETag", "e"}}), T, T);
+      CHECK(cache.lookup(request("https://a.test/swr"), T + 20).decision == CacheDecision::ServeStaleRevalidate && cache.lookup(request("https://a.test/swr"), T + 50).decision == CacheDecision::Revalidate);
+      CHECK(cache.lookup(request("https://a.test/swr"), T + 5).decision == CacheDecision::Fresh);
+    }
+    {  // Revalidation: a 304 refreshes the stored answer; a mismatched strong validator does not.
+      HttpCache cache;
+      cache.store(request("https://a.test/r"), response(200, {{"Date", date(T)}, {"Cache-Control", "max-age=10"}, {"ETag", "\"a\""}, {"Content-Type", "text/plain"}, {"Content-Length", "4"}}, "data"), T, T);
+      CHECK(cache.lookup(request("https://a.test/r"), T + 20).decision == CacheDecision::Revalidate);
+      HttpResponse merged;
+      CHECK(cache.refresh(request("https://a.test/r"), response(304, {{"Date", date(T + 20)}, {"Cache-Control", "max-age=100"}, {"ETag", "\"a\""}}), T + 20, T + 20, merged));
+      CHECK(merged.status == 200 && merged.body == "data" && merged.bytes.size() == 4);
+      std::string content_type;
+      for (const auto &h : merged.headers) if (h.first == "Content-Type") content_type = h.second;
+      CHECK(content_type == "text/plain");
+      CHECK(cache.lookup(request("https://a.test/r"), T + 60).decision == CacheDecision::Fresh);                // the new max-age=100 applies
+      CHECK(!cache.refresh(request("https://a.test/r"), response(304, {{"ETag", "\"b\""}}), T + 70, T + 70, merged));
+      CHECK(!cache.refresh(request("https://a.test/r"), response(200, {}), T, T, merged) && !cache.refresh(request("https://a.test/none"), response(304, {}), T, T, merged));
+    }
+    {  // Unsafe methods invalidate; only the same origin may be flushed through Location headers.
+      HttpCache cache;
+      for (const char *url : {"https://a.test/item", "https://a.test/list", "https://other.test/list", "https://a.test/keep"})
+        cache.store(request(url), response(200, {{"Cache-Control", "max-age=60"}}), T, T);
+      CacheRequest post = request("https://a.test/item"); post.method = "POST";
+      cache.invalidate_after(post, response(500, {{"Location", "/list"}}));
+      CHECK(cache.entries() == 4);                                                                           // a failure invalidates nothing
+      cache.invalidate_after(post, response(201, {{"Location", "/list"}, {"Content-Location", "https://other.test/list"}}));
+      CHECK(cache.entries() == 2 && cache.lookup(request("https://a.test/keep"), T + 1).decision == CacheDecision::Fresh && cache.lookup(request("https://other.test/list"), T + 1).decision == CacheDecision::Fresh);
+      CacheRequest get = request("https://a.test/keep");
+      cache.invalidate_after(get, response(200, {}));
+      CHECK(cache.lookup(request("https://a.test/keep"), T + 1).decision == CacheDecision::Fresh);          // a GET invalidates nothing
+    }
+    {  // Size limits and least-recently-used eviction; persistence.
+      HttpCache::Limits tiny; tiny.memory_bytes = 4000; tiny.max_entry_fraction = 0.5;
+      HttpCache cache(tiny);
+      CHECK(!cache.store(request("https://a.test/huge"), response(200, {{"Cache-Control", "max-age=60"}}, std::string(3000, 'x')), T, T));   // over half the cache
+      cache.store(request("https://a.test/1"), response(200, {{"Cache-Control", "max-age=600"}}, std::string(1200, 'a')), T, T);
+      cache.store(request("https://a.test/2"), response(200, {{"Cache-Control", "max-age=600"}}, std::string(1200, 'b')), T + 1, T + 1);
+      cache.lookup(request("https://a.test/1"), T + 2);                                                       // 1 is used, 2 is now the oldest
+      cache.store(request("https://a.test/3"), response(200, {{"Cache-Control", "max-age=600"}}, std::string(1200, 'c')), T + 3, T + 3);
+      CHECK(cache.lookup(request("https://a.test/1"), T + 4).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/3"), T + 4).decision == CacheDecision::Fresh &&
+            cache.lookup(request("https://a.test/2"), T + 4).decision == CacheDecision::Miss);
+      HttpCache copy;
+      copy.from_json(cache.to_json());
+      CHECK(copy.entries() == cache.entries() && copy.lookup(request("https://a.test/3"), T + 5).entry.body == std::string(1200, 'c'));
+      copy.clear();
+      CHECK(copy.entries() == 0 && copy.bytes() == 0);
     }
   }
   // ---- P4/S108: Content-Security-Policy, Referrer-Policy and the cross-origin isolation headers.
