@@ -16,7 +16,7 @@ ENGINE=["engine/Psycho_base.cpp","engine/Psycho_dom.cpp","engine/Psycho_css.cpp"
         "engine/Psycho_layout.cpp","engine/Psycho_page.cpp","engine/Psycho_regex.cpp","engine/Psycho_cookies.cpp",
         "engine/Psycho_storage.cpp","engine/Psycho_jpeg.cpp","engine/Psycho_svg.cpp","engine/Psycho_canvas.cpp",
         "engine/Psycho_media.cpp","engine/Psycho_mse.cpp","engine/Psycho_page_media.cpp",
-        "engine/Psycho_security.cpp","engine/Psycho_encoding.cpp"]
+        "engine/Psycho_security.cpp","engine/Psycho_encoding.cpp","engine/Psycho_headers.cpp"]
 PLATFORM=["platform/Psycho_host.cpp","platform/Psycho_network.cpp","platform/Psycho_profile.cpp",
           "platform/Psycho_proxy.cpp","platform/Psycho_extension.cpp","platform/Psycho_download.cpp",
           "platform/Psycho_transport.cpp","platform/Psycho_dns.cpp","platform/Psycho_http_client.cpp","platform/Psycho_auth.cpp","platform/Psycho_net_errors.cpp","platform/Psycho_redirect.cpp","platform/Psycho_tls.cpp","platform/Psycho_vault.cpp",

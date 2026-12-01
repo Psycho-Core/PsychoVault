@@ -13,6 +13,7 @@
 #include "../platform/Psycho_http_client.hpp"
 #include "../platform/Psycho_redirect.hpp"
 #include "../platform/Psycho_net_errors.hpp"
+#include "../engine/Psycho_headers.hpp"
 #include <deque>
 #include "../platform/Psycho_vault.hpp"
 #include "../platform/Psycho_spell.hpp"
@@ -3188,6 +3189,112 @@ int main() {
       pool.close_all();
       auto none = client.fetch(get);
       CHECK(!none.ok && none.error_code == "net.connect");
+    }
+  }
+  // ---- P4/S108: Content-Security-Policy, Referrer-Policy and the cross-origin isolation headers.
+  {
+    auto u = [](const char *text) { return *parse_url(text); };
+    const Url page = u("https://app.example.com/index.html");
+    auto csp = [&](const char *text, bool report_only = false) { return CspPolicy::parse(text, report_only); };
+    {
+      auto p = csp("default-src 'self'; img-src https: data:; script-src 'self' cdn.example.net *.gstatic.com; connect-src 'none'");
+      CHECK(p.size() == 1 && p[0].has("default-src") && !p[0].has("font-src"));
+      CHECK(p[0].allows_url("script-src", u("https://app.example.com/a.js"), page));
+      CHECK(!p[0].allows_url("script-src", u("https://evil.test/a.js"), page));
+      CHECK(p[0].allows_url("script-src", u("https://cdn.example.net/a.js"), page));
+      CHECK(p[0].allows_url("script-src", u("https://ssl.gstatic.com/a.js"), page) && !p[0].allows_url("script-src", u("https://gstatic.com/a.js"), page));
+      CHECK(p[0].allows_url("img-src", u("https://anywhere.test/i.png"), page) && !p[0].allows_url("img-src", u("http://anywhere.test/i.png"), page));
+      CHECK(!p[0].allows_url("connect-src", u("https://app.example.com/api"), page));          // 'none'
+      CHECK(p[0].allows_url("font-src", u("https://app.example.com/f.woff"), page) && !p[0].allows_url("font-src", u("https://x.test/f.woff"), page));  // default-src
+      CHECK(p[0].allows_url("frame-ancestors-not-set", u("https://x.test/"), page));          // no directive, no default for unknown names: allowed
+    }
+    {  // Ports, paths, schemes, and the upgrade rule for 'self'.
+      auto p = csp("script-src https://a.test:8443/lib/ http://b.test/exact.js 'self'");
+      CHECK(p[0].allows_url("script-src", u("https://a.test:8443/lib/x.js"), page) && !p[0].allows_url("script-src", u("https://a.test/lib/x.js"), page) &&
+            !p[0].allows_url("script-src", u("https://a.test:8443/other/x.js"), page));
+      CHECK(p[0].allows_url("script-src", u("http://b.test/exact.js"), page) && p[0].allows_url("script-src", u("https://b.test/exact.js"), page) && !p[0].allows_url("script-src", u("http://b.test/other.js"), page));
+      const Url http_page = u("http://app.example.com/");
+      CHECK(p[0].allows_url("script-src", u("https://app.example.com/a.js"), http_page));      // 'self' allows the https upgrade
+      CHECK(!p[0].allows_url("script-src", u("http://app.example.com/a.js"), page));           // but never a downgrade
+    }
+    {  // Inline: unsafe-inline, nonces and hashes; a nonce turns unsafe-inline off; eval.
+      auto a = csp("script-src 'unsafe-inline'");
+      auto b = csp("script-src 'unsafe-inline' 'nonce-abc123'");
+      auto c = csp("script-src 'sha256-qznLcsROx4GACP2dm0UCKCzCG+HiZ1guq6ZZDob/Tng='");
+      CHECK(a[0].allows_inline("script-src", "", "") && !b[0].allows_inline("script-src", "", "") && b[0].allows_inline("script-src", "abc123", "") &&
+            !b[0].allows_inline("script-src", "wrong", ""));
+      CHECK(c[0].allows_inline("script-src", "", "sha256-qznLcsROx4GACP2dm0UCKCzCG+HiZ1guq6ZZDob/Tng=") && !c[0].allows_inline("script-src", "", "sha256-other"));
+      CHECK(!csp("default-src 'self'")[0].allows_inline("script-src", "", "") && csp("img-src *")[0].allows_inline("script-src", "", ""));
+      CHECK(!csp("script-src 'self'")[0].allows_eval() && csp("script-src 'self' 'unsafe-eval'")[0].allows_eval() && csp("img-src *")[0].allows_eval());
+    }
+    {  // frame-ancestors, form-action, flags, several policies, report-only, repeats, case.
+      auto fa = csp("frame-ancestors 'self' https://partner.test");
+      CHECK(fa[0].allows_embedder(u("https://app.example.com/other"), page) && fa[0].allows_embedder(u("https://partner.test/x"), page) && !fa[0].allows_embedder(u("https://evil.test/"), page));
+      CHECK(!csp("frame-ancestors 'none'")[0].allows_embedder(page, page) && csp("img-src *")[0].allows_embedder(u("https://evil.test/"), page));
+      CHECK(!csp("form-action 'self'")[0].allows_navigation_target("form-action", u("https://evil.test/post"), page));
+      auto flags = csp("upgrade-insecure-requests; block-all-mixed-content; default-src *");
+      CHECK(flags[0].upgrade_insecure_requests() && flags[0].block_all_mixed_content() && !csp("default-src *")[0].upgrade_insecure_requests());
+      auto two = csp("script-src 'self', script-src https://cdn.test");
+      CHECK(two.size() == 2 && !csp_all_allow_url(two, "script-src", u("https://cdn.test/a.js"), page) && !csp_all_allow_url(two, "script-src", u("https://app.example.com/a.js"), page));
+      auto report = csp("script-src 'none'", true);
+      CHECK(report[0].report_only() && csp_all_allow_url(report, "script-src", u("https://x.test/a.js"), page));
+      CHECK(csp("script-src 'self'; script-src *")[0].allows_url("script-src", u("https://x.test/a.js"), page) == false);  // the first one wins
+      CHECK(csp("SCRIPT-SRC 'SELF'")[0].allows_url("script-src", u("https://app.example.com/a.js"), page));
+      CHECK(csp("worker-src 'none'; script-src *")[0].allows_url("worker-src", u("https://x.test/w.js"), page) == false);
+      CHECK(csp("child-src 'none'; script-src *")[0].allows_url("worker-src", u("https://x.test/w.js"), page) == false);
+      CHECK(csp("script-src *")[0].allows_url("worker-src", u("https://x.test/w.js"), page));
+      CHECK(csp("").empty() && csp(" , ,").empty());
+      CHECK(!csp("script-src")[0].allows_url("script-src", u("https://x.test/a.js"), page));  // an empty list allows nothing
+    }
+    {  // Referrer-Policy: all eight, on same-origin, cross-origin and downgrade navigations.
+      const Url from = u("https://shop.example.com/cart?id=7#top"), same = u("https://shop.example.com/pay"), cross = u("https://other.test/x"), down = u("http://other.test/x");
+      struct Row { const char *header; const char *same_ref, *cross_ref, *down_ref; };
+      const Row rows[] = {
+          {"no-referrer", "", "", ""},
+          {"no-referrer-when-downgrade", "https://shop.example.com/cart?id=7", "https://shop.example.com/cart?id=7", ""},
+          {"same-origin", "https://shop.example.com/cart?id=7", "", ""},
+          {"origin", "https://shop.example.com/", "https://shop.example.com/", "https://shop.example.com/"},
+          {"strict-origin", "https://shop.example.com/", "https://shop.example.com/", ""},
+          {"origin-when-cross-origin", "https://shop.example.com/cart?id=7", "https://shop.example.com/", "https://shop.example.com/"},
+          {"strict-origin-when-cross-origin", "https://shop.example.com/cart?id=7", "https://shop.example.com/", ""},
+          {"unsafe-url", "https://shop.example.com/cart?id=7", "https://shop.example.com/cart?id=7", "https://shop.example.com/cart?id=7"},
+      };
+      for (const Row &row : rows) {
+        const ReferrerPolicy policy = parse_referrer_policy(row.header);
+        CHECK(referrer_for(policy, from, same) == row.same_ref && referrer_for(policy, from, cross) == row.cross_ref && referrer_for(policy, from, down) == row.down_ref);
+      }
+      CHECK(parse_referrer_policy("") == default_referrer_policy() && parse_referrer_policy("nonsense") == default_referrer_policy());
+      CHECK(parse_referrer_policy("no-referrer, strict-origin") == ReferrerPolicy::StrictOrigin);          // the last known token wins
+      CHECK(parse_referrer_policy("unsafe-url, made-up-value") == ReferrerPolicy::UnsafeUrl);              // an unknown last token is skipped
+      CHECK(referrer_for(ReferrerPolicy::UnsafeUrl, from, u("ftp://x.test/")).empty());
+    }
+    {  // CORP, COEP, COOP.
+      const Url doc = u("https://app.example.com/"), same_site = u("https://img.example.com/a.png"), cross = u("https://cdn.other.test/a.png");
+      CHECK(corp_allows("", doc, cross) && corp_allows("cross-origin", doc, cross) && !corp_allows("same-origin", doc, cross) && corp_allows("same-origin", doc, u("https://app.example.com/a.png")));
+      CHECK(corp_allows("same-site", doc, same_site) && !corp_allows("same-site", doc, cross) && !corp_allows("same-site", doc, u("http://img.example.com/a.png")));
+      CHECK(corp_allows("garbage", doc, cross) && !corp_allows("SAME-ORIGIN", doc, cross));
+      CHECK(parse_coep("require-corp") == Coep::RequireCorp && parse_coep("credentialless; report-to=\"x\"") == Coep::Credentialless && parse_coep("") == Coep::UnsafeNone);
+      CHECK(coep_allows_load(Coep::UnsafeNone, true, false, "", doc, cross));
+      CHECK(!coep_allows_load(Coep::RequireCorp, true, false, "", doc, cross));                    // no opt-in
+      CHECK(coep_allows_load(Coep::RequireCorp, true, false, "cross-origin", doc, cross) && !coep_allows_load(Coep::RequireCorp, true, false, "same-origin", doc, cross));
+      CHECK(coep_allows_load(Coep::RequireCorp, false, false, "", doc, doc) && coep_allows_load(Coep::RequireCorp, true, true, "", doc, cross));  // same-origin and CORS loads are exempt
+      CHECK(coep_allows_load(Coep::Credentialless, true, false, "", doc, cross));
+      CHECK(parse_coop("same-origin") == Coop::SameOrigin && parse_coop("same-origin-allow-popups") == Coop::SameOriginAllowPopups && parse_coop("x") == Coop::UnsafeNone);
+      CHECK(!coop_requires_new_group(Coop::UnsafeNone, doc, Coop::UnsafeNone, cross));
+      CHECK(!coop_requires_new_group(Coop::SameOrigin, doc, Coop::SameOrigin, u("https://app.example.com/two")));
+      CHECK(coop_requires_new_group(Coop::SameOrigin, doc, Coop::SameOrigin, cross) && coop_requires_new_group(Coop::SameOrigin, doc, Coop::UnsafeNone, doc));
+      CHECK(coop_requires_new_group(Coop::UnsafeNone, doc, Coop::SameOrigin, doc));
+    }
+    {  // HSTS corners the older tests did not name.
+      HttpsPolicy hsts;
+      const int64_t now = 1000000;
+      CHECK(hsts.record_header("example.com", true, "max-age=31536000; includeSubDomains", now) && hsts.requires_https("deep.sub.example.com"));
+      CHECK(!hsts.record_header("plain.test", false, "max-age=31536000", now) && !hsts.requires_https("plain.test"));   // never from http
+      hsts.record_header("example.com", true, "max-age=0", now + 1);
+      CHECK(!hsts.requires_https("example.com"));                                                                       // max-age=0 forgets it
+      hsts.record_header("10.0.0.1", true, "max-age=31536000", now);
+      hsts.record_header("[::1]", true, "max-age=31536000", now);
+      CHECK(!hsts.requires_https("10.0.0.1") && !hsts.requires_https("[::1]"));                                         // RFC 6797: an IP address is never an HSTS host
     }
   }
   // ---- P4/S106: cookie rules beyond the basics. Each check names one rule of RFC 6265 / 6265bis.
