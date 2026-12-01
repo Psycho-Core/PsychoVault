@@ -227,10 +227,14 @@ ConnectionPool::Connector make_connector(DnsResolver &resolver) {
     }
     // Each address in turn, in the order the policy gave; the first that connects wins.
     std::string last = "I could not connect to " + key.host;
-    for (const auto &address : addresses) {
+    for (size_t index = 0; index < addresses.size(); ++index) {
+      const auto &address = addresses[index];
       Socket socket;
       std::string attempt_error;
-      if (!socket.connect_to(address.text, key.port, timeout_ms, attempt_error, "that server")) {
+      // An address that does not answer must not use up the whole budget while others are still to try: every
+      // address but the last gets a few seconds, the last gets whatever remains.
+      const int attempt_ms = index + 1 < addresses.size() ? (std::min)(timeout_ms, 4000) : timeout_ms;
+      if (!socket.connect_to(address.text, key.port, attempt_ms, attempt_error, "that server")) {
         last = attempt_error;
         continue;
       }

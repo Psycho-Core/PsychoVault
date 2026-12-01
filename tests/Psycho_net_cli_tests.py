@@ -150,9 +150,13 @@ class NetCli(unittest.TestCase):
 
     def test_nothing_is_listening(self):
         # Port 9 (discard) on loopback is closed on a normal machine; the refusal is named as a connect failure.
-        done = subprocess.run([str(NET), "--timeout-ms", "3000", "http://127.0.0.1:9/"], capture_output=True, text=True, timeout=30)
+        started = time.time()
+        done = subprocess.run([str(NET), "--timeout-ms", "15000", "http://127.0.0.1:9/"], capture_output=True, text=True, timeout=60)
         out = json.loads(done.stdout.splitlines()[0])
         self.assertEqual((done.returncode, out["ok"], out["errorCode"]), (1, False, "net.connect"))
+        # A refusal is an answer, not a silence: it must not take anything like the 15 s limit (on Windows a failed
+        # connect is reported in a different set of the socket wait, and waiting on the wrong one waits it all out).
+        self.assertLess(time.time() - started, 6)
 
     def test_a_name_that_does_not_exist_is_a_name_failure(self):
         done = subprocess.run([str(NET), "--timeout-ms", "5000", "http://no-such-host.invalid/"], capture_output=True, text=True, timeout=30)

@@ -62,11 +62,15 @@ bool connect_with_timeout(intptr_t fd, const addrinfo *at, int timeout_ms) {
   if (connect(SOCKET(fd), at->ai_addr, int(at->ai_addrlen)) == 0) {
     done = true;
   } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
-    fd_set writable;
+    // On Windows a connect that fails (a refused port, an unreachable address) is reported in the EXCEPT set,
+    // not the write set, so waiting on the write set alone means waiting out the whole timeout for a refusal.
+    fd_set writable, failed;
     FD_ZERO(&writable);
+    FD_ZERO(&failed);
     FD_SET(SOCKET(fd), &writable);
+    FD_SET(SOCKET(fd), &failed);
     timeval limit{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-    if (select(0, nullptr, &writable, nullptr, &limit) == 1) {
+    if (select(0, nullptr, &writable, &failed, &limit) > 0 && !FD_ISSET(SOCKET(fd), &failed)) {
       int so_error = 0;
       int size = sizeof so_error;
       getsockopt(SOCKET(fd), SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&so_error), &size);
