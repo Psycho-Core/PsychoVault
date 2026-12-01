@@ -20,6 +20,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 INVENTORY = ROOT / "docs/reference/legacy-inventory.json"
+sys.path.insert(0, str(ROOT / "tools"))
+from Psycho_inventory import load_inventory  # noqa: E402
 OUTPUT = ROOT / "ui/settings.html"
 
 # id -> (label, description). Labels the inventory gets wrong (it records the nearest label,
@@ -47,6 +49,7 @@ COPY = {
     "sleepTabsMin": ("Sleep tabs after", "Minutes before idle tabs sleep; 0 means never. Pinned tabs never sleep. Battery saver can sleep tabs sooner."),
     "sleepExclude": ("Never sleep these sites", "One hostname per line, for example example.com. Exact hostnames only. Audio-playing and loading tabs are also skipped. Unsaved forms may still be lost."),
     "netLimit": ("Bandwidth cap", "Downloads are paused and resumed to hold the average, so this is a duty cycle, not a hard ceiling."),
+    "ownNetwork": ("Use PsychoVault's own network stack (experimental)", "Sends direct requests through PsychoVault's own name lookup, TLS and HTTP code instead of Windows' WinHTTP. It never bypasses a proxy or a VPN, and the system proxy setting keeps using WinHTTP. Takes effect after a restart."),
     "batteryAuto": ("Battery saver on unplug", "Turn the limiter and fast tab sleep on by itself when the power lead comes out."),
     "spellCheck": ("Spell-check text you type in pages", "Turns the whole feature on or off: red underlines in a page's own fields, the suggestions in the right-click menu and \u201cAdd to dictionary\u201d. The address bar, the palette and this page are deliberately not checked."),
     "spellBuiltin": ("PsychoVault's own checker", "This is what draws the red line and offers \u201cthe\u201d for \u201cteh\u201d: a built-in word list plus your own words, checked in the page. Turn it off only if you do not want any checking."),
@@ -100,7 +103,7 @@ GROUPS = {
     "extensions": [("Extensions", ["@ext_intro", "@ext_callout_open", "vpnCheckOpen", "protonVpnRestore", "protonVpnStatus",
                                    "proxySelfTest", "proxyStatus", "@ext_callout_close", "@ext_result", "@ext_after",
                                    "extAddFolder", "extAddCrx", "extReload"])],
-    "performance": [("Governor", ["cpuLimit", "batterySaver", "sleepTabsMin", "sleepExclude", "netLimit", "batteryAuto"])],
+    "performance": [("Governor", ["cpuLimit", "batterySaver", "sleepTabsMin", "sleepExclude", "netLimit", "batteryAuto", "ownNetwork"])],
     "appearance": [("Appearance", ["theme", "accent", "hideSidebar", "modCss", "modSave", "modClear"]),
                    ("Enhance & personality", ["enhanceVideo", "enhanceImages", "uiSounds", "soundVol", "mediaKeys", "mediaAutoPause", "panicEnabled", "panicUrl"]),
                    ("Sidebar services and speed dial", ["railIcons", "svcAdd", "svcSave", "tileAdd", "tileSave"])],
@@ -253,7 +256,7 @@ def group_buttons(rendered: list[str]) -> list[str]:
 
 
 def build() -> str:
-    inventory = json.loads(INVENTORY.read_text(encoding="utf-8"))
+    inventory = load_inventory()
     defaults = inventory["defaultSettings"]
     categories = inventory["settingsCategories"]
     nav, panels, seen = [], [], set()

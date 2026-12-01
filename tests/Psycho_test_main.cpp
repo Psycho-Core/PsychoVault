@@ -15,6 +15,7 @@
 #include "../platform/Psycho_net_errors.hpp"
 #include "../engine/Psycho_headers.hpp"
 #include "../platform/Psycho_cache.hpp"
+#include "../platform/Psycho_own_fetch.hpp"
 #include <deque>
 #include "../platform/Psycho_vault.hpp"
 #include "../platform/Psycho_spell.hpp"
@@ -3283,6 +3284,34 @@ int main() {
     CHECK(run_pac("var x = 1;", u("http://a.test/"), 400000, &host).error.find("FindProxyForURL") != std::string::npos);
     CHECK(!run_pac(std::string(300 * 1024, ' '), u("http://a.test/"), 400000, &host).ok);
   }
+  // ---- My own stack must never carry what a proxy, a VPN or the system's proxy settings should carry.
+  {
+    auto u = [](const char *text) { return *parse_url(text); };
+    ProxyConfig direct;
+    CHECK(own_stack_may_carry(direct, u("https://example.com/")));
+    ProxyConfig system_mode;
+    system_mode.mode = ProxyConfig::Mode::System;
+    CHECK(!own_stack_may_carry(system_mode, u("https://example.com/")));
+    ProxyConfig fixed;
+    fixed.mode = ProxyConfig::Mode::FixedServers;
+    fixed.single.scheme = "http"; fixed.single.host = "proxy.test"; fixed.single.port = 8080;
+    CHECK(!own_stack_may_carry(fixed, u("https://example.com/")));
+    fixed.bypass = {"intranet.test", "<local>"};
+    CHECK(own_stack_may_carry(fixed, u("https://intranet.test/")) && own_stack_may_carry(fixed, u("http://box/")) && !own_stack_may_carry(fixed, u("https://example.com/")));
+    ProxyConfig vpn;
+    vpn.mode = ProxyConfig::Mode::FixedServers;
+    vpn.fail_closed = true;
+    CHECK(!own_stack_may_carry(vpn, u("https://example.com/")));      // fail-closed with no usable server: refused, never direct
+    ProxyConfig pac;
+    pac.mode = ProxyConfig::Mode::PacScript;
+    pac.pac = "function FindProxyForURL(u, h) { return h == 'direct.test' ? 'DIRECT' : 'PROXY pac.test:3128'; }";
+    CHECK(own_stack_may_carry(pac, u("https://direct.test/")) && !own_stack_may_carry(pac, u("https://other.test/")));
+    ProxyConfig broken_pac = pac;
+    broken_pac.pac = "this is not javascript";
+    CHECK(own_stack_may_carry(broken_pac, u("https://example.com/")));  // not fail-closed: the old behaviour was direct, so direct is allowed
+    broken_pac.fail_closed = true;
+    CHECK(!own_stack_may_carry(broken_pac, u("https://example.com/")));
+  }
   // ---- P4/S109 (continued): fixed-server routing, bypass lists, fail-closed, configuration validation.
   {
     auto u = [](const char *text) { return *parse_url(text); };
@@ -4277,6 +4306,7 @@ int main() {
     CHECK(!settings.set("spellUserWords", Json(std::string("bad\x01")), e) && e.code == "setting.lines");
     // No dedicated field: the bag keeps the validated value, typed by its catalog row.
     CHECK(settings.set("uiSounds", Json(true), e) && profile.extra_settings.flag("uiSounds"));
+    CHECK(settings.set("ownNetwork", Json(true), e) && profile.extra_settings.flag("ownNetwork") && !settings.set("ownNetwork", Json("yes"), e) && e.code == "setting.type");
     CHECK(settings.set("netLimit", Json(256), e) && profile.extra_settings.num("netLimit") == 256);
     CHECK(!settings.set("netLimit", Json(3), e) && e.code == "setting.choice");
     CHECK(settings.set("clearOnExit", Json("cache"), e) && profile.clear_on_exit &&

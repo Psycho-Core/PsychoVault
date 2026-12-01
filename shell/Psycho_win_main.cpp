@@ -6723,7 +6723,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
   b.smoke_settings = command.smoke_settings;
   // The engine-rendered frame is the browser's chrome. The older smokes drive the page alone, so they
   // keep it off unless they ask for it; --no-chrome turns it off for debugging.
-  if (command.own_net) set_own_stack_enabled(true);
+  // The switch on the command line, or the setting (Settings > Performance), turns my own network stack on.
+  if (command.own_net || b.profile.extra_settings.flag("ownNetwork")) set_own_stack_enabled(true);
   if (!command.no_chrome && (command.chrome || !command.smoke || command.smoke_settings)) b.enable_chrome();
   b.start_tick = GetTickCount();
   if (smoke && !capture.empty() && (command.smoke_chrome || command.smoke_settings)) {

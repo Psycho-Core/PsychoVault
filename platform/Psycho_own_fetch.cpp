@@ -60,6 +60,13 @@ std::string header_value(const HttpResponse &response, const char *name) {
 } // namespace
 
 thread_local bool t_bypass = false;
+bool own_stack_may_carry(const ProxyConfig &proxy, const Url &url) {
+  if (proxy.mode == ProxyConfig::Mode::Direct) return true;
+  if (proxy.mode == ProxyConfig::Mode::System) return false;
+  ProxyServer chosen;
+  std::string reason;
+  return proxy.route(url, chosen, reason) && chosen.empty() && reason.empty();
+}
 void set_own_stack_enabled(bool enabled) { g_enabled = enabled; }
 void own_fetch_bypass_cache(bool bypass) { t_bypass = bypass; }
 void own_cache_enable(bool enabled) { stack().cache_on = enabled; }

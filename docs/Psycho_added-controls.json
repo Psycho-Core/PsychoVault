@@ -1,0 +1,13 @@
+{
+  "note": "Settings controls PsychoVault added itself, beyond the ones in the legacy inventory (docs/reference/legacy-inventory.json). Merged in by tools/Psycho_inventory.py.",
+  "settingsCategories": [
+    {
+      "id": "performance",
+      "controls": [
+        { "id": "ownNetwork", "kind": "input", "type": "checkbox",
+          "label": "Use PsychoVault's own network stack (experimental)", "options": [] }
+      ]
+    }
+  ],
+  "defaultSettings": { "ownNetwork": "false" }
+}

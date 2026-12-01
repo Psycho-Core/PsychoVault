@@ -23,6 +23,12 @@ void own_cache_enable(bool enabled);  // on by default with the stack
 // RequestOptions has no such field, so the switch is per call through this thread-local flag.
 void own_fetch_bypass_cache(bool bypass);
 
+// Whether my own stack may carry this request at all. It connects directly, so it must never take a request that
+// a proxy or VPN is meant to carry (a leak), nor one the operating system's proxy settings would route (it does not
+// read them). Only a configuration that resolves to "direct" for this very URL qualifies: no proxy, or a proxy
+// whose bypass list or PAC script says DIRECT here. A refused route (fail-closed) does not qualify either.
+bool own_stack_may_carry(const ProxyConfig &proxy, const Url &url);
+
 // One request, redirects included. `initial` has already passed prepare_request in the caller (policy block and
 // the first https upgrade); every later hop is checked here.
 Resource own_fetch(const Url &initial, const NetworkPolicy &policy, const RequestOptions &options, int timeout_ms,

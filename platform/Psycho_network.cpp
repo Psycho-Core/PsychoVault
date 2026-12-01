@@ -401,7 +401,7 @@ Resource fetch_url_transport(const Url &initial, const NetworkPolicy &policy,
   }
   // The direct path on my own stack, when it has been asked for (--own-net). The route above has already
   // ruled out a proxy, and the request has already passed my policy.
-  if (own_stack_enabled()) return own_fetch(url, policy, options, timeout_ms, max_bytes);
+  if (own_stack_enabled() && own_stack_may_carry(policy.proxy, url)) return own_fetch(url, policy, options, timeout_ms, max_bytes);
   HINTERNET session = WinHttpOpen(L"PsychoVault/0.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!session) {
