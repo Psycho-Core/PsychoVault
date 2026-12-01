@@ -3192,6 +3192,34 @@ int main() {
       CHECK(!none.ok && none.error_code == "net.connect");
     }
   }
+  // ---- URL resolution: the examples of RFC 3986 section 5.4 (base http://a/b/c/d;p?q) and the trailing slash.
+  {
+    const Url base = *parse_url("http://a/b/c/d;p?q");
+    struct Case { const char *reference, *expected; };
+    const Case table[] = {
+        {"g", "http://a/b/c/g"}, {"./g", "http://a/b/c/g"}, {"g/", "http://a/b/c/g/"}, {"/g", "http://a/g"}, {"//g", "http://g/"},
+        {"?y", "http://a/b/c/d;p?y"}, {"g?y", "http://a/b/c/g?y"}, {"#s", "http://a/b/c/d;p?q#s"}, {"g#s", "http://a/b/c/g#s"},
+        {"g?y#s", "http://a/b/c/g?y#s"}, {";x", "http://a/b/c/;x"}, {"g;x", "http://a/b/c/g;x"}, {"g;x?y#s", "http://a/b/c/g;x?y#s"},
+        {"", "http://a/b/c/d;p?q"}, {".", "http://a/b/c/"}, {"./", "http://a/b/c/"}, {"..", "http://a/b/"}, {"../", "http://a/b/"},
+        {"../g", "http://a/b/g"}, {"../..", "http://a/"}, {"../../", "http://a/"}, {"../../g", "http://a/g"},
+        {"../../../g", "http://a/g"}, {"../../../../g", "http://a/g"}, {"/./g", "http://a/g"}, {"/../g", "http://a/g"},
+        {"g.", "http://a/b/c/g."}, {".g", "http://a/b/c/.g"}, {"g..", "http://a/b/c/g.."}, {"..g", "http://a/b/c/..g"},
+        {"./../g", "http://a/b/g"}, {"./g/.", "http://a/b/c/g/"}, {"g/./h", "http://a/b/c/g/h"}, {"g/../h", "http://a/b/c/h"},
+        {"g;x=1/./y", "http://a/b/c/g;x=1/y"}, {"g;x=1/../y", "http://a/b/c/y"}, {"http://other/x/", "http://other/x/"},
+    };
+    for (const Case &c : table) {
+      const auto got = resolve_url(base, c.reference);
+      const std::string text = got ? got->href(true) : std::string("<none>");
+      if (text != c.expected) std::cerr << "resolve [" << c.reference << "] gave " << text << ", expected " << c.expected << "\n";
+      CHECK(text == c.expected);
+    }
+    // A path that ends in a slash keeps it, and /dir and /dir/ are different addresses.
+    CHECK(parse_url("http://h/dir/")->path == "/dir/" && parse_url("http://h/dir")->path == "/dir" && parse_url("http://h/a/b/?q=1")->href(true) == "http://h/a/b/?q=1");
+    CHECK(parse_url("http://h/a//b/")->path == "/a/b/" && parse_url("http://h//")->path == "/" && parse_url("http://h/a/./b/../c/")->path == "/a/c/");
+    // Relative links inside a directory page resolve against the directory, which is why the slash matters.
+    CHECK(resolve_url(*parse_url("http://h/docs/"), "page.html")->href(true) == "http://h/docs/page.html");
+    CHECK(resolve_url(*parse_url("http://h/docs"), "page.html")->href(true) == "http://h/page.html");
+  }
   // ---- P4/S109: proxy routing, bypass rules, PAC helpers, PAC result parsing, fail-closed.
   {
     auto u = [](const char *text) { return *parse_url(text); };

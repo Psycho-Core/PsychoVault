@@ -136,3 +136,24 @@ empty cache, which dies with it - by construction, not by test).
 
 Still open: a disk tier (nothing persists), cache size shown to the person, "Clear cached files" as its own action,
 `Cache-Control` extensions beyond the usual set, and range requests.
+
+## The 40-site run (Windows run 46583698932, commit 9c11c26) and the bug it found
+
+One fetch of each of 40 popular sites through my own stack on a GitHub-hosted Windows runner, with the minimal
+`pv-net` request headers (no cookie jar): **30 loaded**, 10 did not.
+
+- **2 were a real bug of mine, in the engine's URL code, present since early in the project:** `developer.mozilla.org`
+  and `docs.python.org/3/` ended in "keeps sending me back". The cause was `remove_dots` in `engine/Psycho_base.cpp`:
+  a flag that records "the path ended in a slash" was cleared by the empty segment that a final `/` produces, so
+  **every URL lost its trailing slash** (`/dir/` became `/dir`). A server that canonicalises `/dir` to `/dir/` then
+  looped, and relative links on a directory page resolved against the wrong directory. Fixed; 41 checks for the
+  RFC 3986 section 5.4 table plus the slash cases; the whole existing suite (5134 unit checks, 18 + 28 goldens, every
+  P2 contract and UI suite) still passes, so nothing had encoded the bug; a real-socket regression test pins it.
+- **6 answered 403** (reddit, nytimes, stackoverflow, npmjs, medium, ebay) and **2 never connected within 15 s**
+  (gnu.org, neverssl.com). I have **not** shown that these are the servers refusing a datacenter address or an unknown
+  program: that is the likely reading, since the other 30 worked with the same code, but I could not look from here
+  (this session's network blocks those hosts). A real browser sends a fuller set of headers than `pv-net` does, and
+  the browser's own user agent names itself honestly, so some sites may block it too. To check: the same sites with
+  the browser's headers, and from a non-datacenter address (a person's machine).
+- What the 30 show: HTTPS with gzip, redirects (up to 3 hops), keep-alive, both Wikipedia hosts, Google, GitHub,
+  Cloudflare, Amazon, YouTube, X, LinkedIn, Netflix, PayPal and others, each in 34-780 ms.

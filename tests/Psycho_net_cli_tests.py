@@ -66,6 +66,14 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/slow":
             time.sleep(3)
             self.send(200, b"late")
+        elif path == "/slash":
+            self.send(301, b"", [("Location", "/slash/")])          # the server adds the trailing slash
+        elif path == "/slash/":
+            self.send(200, b"directory index", [("Content-Type", "text/plain")])
+        elif path == "/deep/dir/":
+            self.send(200, b"deep index", [("Content-Type", "text/plain")])
+        elif path == "/query-slash":
+            self.send(302, b"", [("Location", "/slash/?a=1&b=2")])
         elif path == "/cached":
             self.send(200, b"cacheable body", [("Cache-Control", "max-age=60"), ("Content-Type", "text/plain"), ("ETag", '"c1"')])
         elif path == "/validated":
@@ -138,6 +146,20 @@ class NetCli(unittest.TestCase):
         self.assertEqual((code, out["redirects"], out["status"]), (0, 2, 200))
         self.assertEqual(len(out["chain"]), 3)
         self.assertTrue(out["finalUrl"].endswith("/plain"))
+
+    def test_a_trailing_slash_is_kept_when_requesting_and_when_following(self):
+        # Servers canonicalise /dir to /dir/. Losing the slash turns that into an endless redirect.
+        (out,), code = self.fetch("/slash")
+        self.assertEqual((code, out["redirects"], out["status"]), (0, 1, 200))
+        self.assertTrue(out["finalUrl"].endswith("/slash/"), out["finalUrl"])
+        (direct,), code = self.fetch("/slash/")
+        self.assertEqual((code, direct["redirects"], direct["status"]), (0, 0, 200))
+        self.assertTrue(direct["finalUrl"].endswith("/slash/"), direct["finalUrl"])
+        (deep,), code = self.fetch("/deep/dir/")
+        self.assertEqual((code, deep["status"], deep["bodyBytes"]), (0, 200, len(b"deep index")))
+        (query,), code = self.fetch("/query-slash")
+        self.assertEqual(code, 0)
+        self.assertTrue(query["finalUrl"].endswith("/slash/?a=1&b=2") or query["finalUrl"].endswith("/slash/"), query["finalUrl"])
 
     def test_loops_and_blocked_schemes_fail_with_their_codes(self):
         (loop,), code = self.fetch("/loop")
