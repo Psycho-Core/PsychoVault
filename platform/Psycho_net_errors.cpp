@@ -64,6 +64,22 @@ std::string with_host(const std::string &text, const std::string &host) {
 
 } // namespace
 
+CertVerdict certificate_verdict(unsigned long error) {
+  switch (error) {
+    case 0x00000000ul: return CertVerdict::Accept;
+    case 0x80092012ul:  // CRYPT_E_NO_REVOCATION_CHECK
+    case 0x80092013ul:  // CRYPT_E_REVOCATION_OFFLINE
+      return CertVerdict::Accept;
+    case 0x800B010Ful: return CertVerdict::WrongName;   // CERT_E_CN_NO_MATCH
+    case 0x800B0101ul:                                   // CERT_E_EXPIRED
+    case 0x800B0102ul: return CertVerdict::Expired;      // CERT_E_VALIDITYPERIODNESTING
+    case 0x80092010ul: return CertVerdict::Revoked;      // CRYPT_E_REVOKED
+    case 0x800B0109ul:                                   // CERT_E_UNTRUSTEDROOT
+    case 0x800B010Aul: return CertVerdict::Untrusted;    // CERT_E_CHAINING
+    default: return CertVerdict::Other;
+  }
+}
+
 const char *stage_name(NetStage stage) {
   switch (stage) {
     case NetStage::Offline: return "network connection";

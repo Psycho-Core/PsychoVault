@@ -28,4 +28,10 @@ const char *stage_name(NetStage stage);
 // Maps a free-text transport error onto a code ("" when it cannot tell).
 std::string classify_message(const std::string &message);
 
+// What a certificate-policy result from the operating system means for the connection. The numbers are the
+// documented HRESULTs, so the decision can be tested anywhere. "No revocation information" is Accept: I do no
+// live revocation lookups, so its absence says nothing against the certificate.
+enum class CertVerdict { Accept, WrongName, Expired, Revoked, Untrusted, Other };
+CertVerdict certificate_verdict(unsigned long windows_error);
+
 } // namespace pv

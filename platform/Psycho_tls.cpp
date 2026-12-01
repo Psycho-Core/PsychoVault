@@ -3,6 +3,7 @@
 // through the security provider the operating system maintains. A build without a
 // provider refuses the connection rather than sending anything in the clear.
 #include "Psycho_transport.hpp"
+#include "Psycho_net_errors.hpp"
 #include <cstring>
 
 #ifdef _WIN32
@@ -121,14 +122,36 @@ bool verify_certificate(PCCERT_CONTEXT leaf, const std::string &server_name, std
   policy.pvExtraPolicyPara = &extra;
   CERT_CHAIN_POLICY_STATUS policy_status{};
   policy_status.cbSize = sizeof policy_status;
-  bool ok = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &policy, &policy_status) != FALSE &&
-            policy_status.dwError == 0;
+  const BOOL ran = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &policy, &policy_status);
   CertFreeCertificateChain(chain);
-  if (!ok) {
-    error = "the certificate this server sent is not for " + server_name + ", so I stopped";
+  if (!ran) {
+    error = status_text("Windows could not check this certificate", long(GetLastError()));
     return false;
   }
-  return true;
+  // Each Windows answer has its own meaning. "No revocation information available" is not a verdict on the
+  // certificate (browsers soft-fail it too, and I deliberately do no live lookups), so it passes; everything else
+  // that is not success is named for what it is rather than blamed on the name.
+  switch (certificate_verdict(static_cast<unsigned long>(policy_status.dwError))) {
+    case CertVerdict::Accept:
+      return true;
+    case CertVerdict::WrongName:
+      error = "the certificate this server sent is not for " + server_name + ", so I stopped";
+      return false;
+    case CertVerdict::Expired:
+      error = "the certificate this server sent has expired or is not valid yet, so I stopped";
+      return false;
+    case CertVerdict::Revoked:
+      error = "the certificate this server sent is revoked, so I stopped";
+      return false;
+    case CertVerdict::Untrusted:
+      error = "the certificate this server sent does not chain to a root I trust, so I stopped";
+      return false;
+    case CertVerdict::Other:
+      break;
+  }
+  error = status_text("the certificate this server sent failed Windows's web-server check, so I stopped",
+                      long(policy_status.dwError));
+  return false;
 }
 } // namespace
 

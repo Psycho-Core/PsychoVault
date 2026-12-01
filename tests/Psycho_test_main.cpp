@@ -3755,6 +3755,12 @@ int main() {
     CHECK(classify_message("that response was larger than I will hold in memory") == "net.too-large");
     CHECK(classify_message("that page redirected more times than I will follow") == "net.too-many-redirects");
     CHECK(classify_message("the server did not answer in time") == "net.timeout");
+    // Windows certificate-policy results: only success and "no revocation information" are accepted.
+    CHECK(certificate_verdict(0) == CertVerdict::Accept && certificate_verdict(0x80092012ul) == CertVerdict::Accept && certificate_verdict(0x80092013ul) == CertVerdict::Accept);
+    CHECK(certificate_verdict(0x800B010Ful) == CertVerdict::WrongName && certificate_verdict(0x800B0101ul) == CertVerdict::Expired &&
+          certificate_verdict(0x80092010ul) == CertVerdict::Revoked && certificate_verdict(0x800B0109ul) == CertVerdict::Untrusted &&
+          certificate_verdict(0x800B010Aul) == CertVerdict::Untrusted);
+    for (unsigned long unknown : {1ul, 0x800B0100ul, 0x800B0110ul, 0x80090308ul, 0xFFFFFFFFul}) CHECK(certificate_verdict(unknown) == CertVerdict::Other);
     CHECK(classify_message("the certificate this server sent has expired or is not valid yet, so I stopped") == "tls.cert-expired");
     CHECK(classify_message("the certificate this server sent is revoked, so I stopped") == "tls.cert-revoked");
     CHECK(classify_message("the certificate this server sent does not chain to a root I trust, so I stopped") == "tls.cert-untrusted");
