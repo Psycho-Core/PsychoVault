@@ -161,6 +161,12 @@ FetchResult HttpClient::fetch(const FetchRequest &request) {
     if (!stream) {
       result.error = error.empty() ? "I could not connect to " + request.host : error;
       result.error_code = "net.connect";
+      // A connector may name the stage that failed by prefixing its message with "code|" (dns.not-found|...).
+      const size_t bar = result.error.find('|');
+      if (bar != std::string::npos && bar > 0 && bar < 40 && result.error.find(' ') > bar) {
+        result.error_code = result.error.substr(0, bar);
+        result.error = result.error.substr(bar + 1);
+      }
       return result;
     }
     result.reused_connection = reused;
@@ -188,6 +194,13 @@ FetchResult HttpClient::fetch(const FetchRequest &request) {
       result.error_code = guarded.stopped;
       return result;
     }
+    // A blocking read that ran into the socket's own timeout comes back as a read error; if the deadline has
+    // passed by then, the honest name for it is a timeout, not a protocol fault.
+    if (now_() >= deadline) {
+      result.error = "the request took longer than its time limit";
+      result.error_code = "net.timeout";
+      return result;
+    }
     // A connection that sat idle may have been closed by the server. If nothing of a reply arrived and the
     // request is safe to repeat, one more try on a fresh connection is invisible to the page.
     if (reused && attempt == 0 && response.status == 0 && idempotent(request.method)) {
@@ -208,7 +221,7 @@ ConnectionPool::Connector make_connector(DnsResolver &resolver) {
     std::vector<IpAddress> addresses;
     DnsFailure failure;
     if (!resolver.resolve(key.host, addresses, failure)) {
-      error = failure.message;
+      error = failure.code + "|" + failure.message;
       return nullptr;
     }
     // Each address in turn, in the order the policy gave; the first that connects wins.
@@ -224,7 +237,7 @@ ConnectionPool::Connector make_connector(DnsResolver &resolver) {
       if (key.scheme != "https") return base;
       auto tls = TlsStream::open(*base, key.host, attempt_error);
       if (!tls) {
-        error = attempt_error;
+        error = "tls.handshake|" + attempt_error;
         return nullptr;
       }
       // The TLS stream reads and writes through the socket stream, so both live as long as the connection.

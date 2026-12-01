@@ -54,7 +54,7 @@ def msvc_env():
     if not shutil.which("cl",path=env.get("PATH")):raise RuntimeError("cl still not found after VsDevCmd")
     return env
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument("--compiler",choices=["auto","msvc","gcc"],default="auto");ap.add_argument("--outdir",default="build");ap.add_argument("--sanitizers",action="store_true");ap.add_argument("--target",choices=["all","engine","tests","conformance"],default="all",help="build one target, so a measurement job does not compile the shell as well");args=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument("--compiler",choices=["auto","msvc","gcc"],default="auto");ap.add_argument("--outdir",default="build");ap.add_argument("--sanitizers",action="store_true");ap.add_argument("--target",choices=["all","engine","tests","conformance","net"],default="all",help="build one target, so a measurement job does not compile the shell as well");args=ap.parse_args()
     out=(ROOT/args.outdir).resolve();out.mkdir(parents=True,exist_ok=True)
     # My spelling vocabulary ships inside the exe: this header embeds the words
     # file as one raw string, so a portable build has no loose assets.
@@ -135,6 +135,9 @@ def main():
     winlibs=["kernel32","user32","gdi32","d2d1","dwrite","advapi32","userenv","bcrypt","winhttp","shell32","ole32","dwmapi","ws2_32","crypt32","secur32","avrt","comdlg32"]
     if args.target in ("all","engine"):
         target("pv-engine",ENGINE+["tools/Psycho_engine_cli.cpp"],winlibs if windows else [])
+    # My network stack as a command: DNS policy, sockets, TLS, HTTP client, redirects, decoding.
+    if args.target in ("all","net"):
+        target("pv-net",ENGINE+PLATFORM+["tools/Psycho_net_cli.cpp"],winlibs if windows else [])
     if args.target in ("all","tests"):
         target("pv-tests",ENGINE+PLATFORM+RUNTIME+RUNTIME_TESTS+["tests/Psycho_test_main.cpp"],winlibs if windows else [])
     # The conformance runner is its own small target: my parser and interpreter plus

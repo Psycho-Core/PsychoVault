@@ -49,6 +49,25 @@ jobs:
           $code = $LASTEXITCODE
           "exit code: $code" | Tee-Object -Append build/engine-tests.txt
           if ($code -ne 0) { exit $code }
+      - name: Run my network stack against a real local server (S112)
+        shell: pwsh
+        env:
+          PV_NET: build\pv-net.exe
+        run: |
+          python tests/Psycho_net_cli_tests.py 2>&1 | Tee-Object build/net-cli-tests.txt
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($line in (Get-Content build/net-cli-tests.txt)) { Write-Host "::error title=Network stack tests::$line" }
+            exit $LASTEXITCODE
+          }
+      - name: Run my network stack against the live internet (S113, report only)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # Real servers, real DNS, real TLS through Schannel, real redirects and compression. The internet is
+          # not under my control, so a failure here is a report to read, not a reason to stop the build; the
+          # output is one JSON object per fetch.
+          .\build\pv-net.exe --timeout-ms 20000 --twice --body-bytes 80 http://example.com/ https://example.com/ https://www.iana.org/ https://en.wikipedia.org/ https://www.wikipedia.org/ https://httpbin.org/gzip https://httpbin.org/redirect/3 https://expired.badssl.com/ https://wrong.host.badssl.com/ https://self-signed.badssl.com/ 2>&1 | Tee-Object build/net-live.txt
+          Write-Host "pv-net exit code: $LASTEXITCODE"
       - name: Run rendering golden suite
         shell: pwsh
         run: |
