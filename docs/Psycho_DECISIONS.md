@@ -70,3 +70,10 @@ You asked me to complete P3. I built every step in S080-S093 that I can build an
 2. **Real favicons on the rail and tabs (S087).** It needs an ICO decoder and a favicon cache with its own fetch and privacy rules; letter tiles stand in. It is a P4/P5 item (network and web platform), not UI work.
 
 What is still open for the gate: your visual review; the 29-39% pixel differences on the Extensions, Performance and About settings pages and the new-tab page; and the untested Windows behaviours listed at the end of `Psycho_P3_GATE_AUDIT.md`.
+
+## D015 - P4 audited: gate met on CI, phase not closed (recorded 2026-12-02)
+
+`docs/Psycho_P4_GATE_AUDIT.md`. The exit gate's two clauses pass on a Windows runner (every nettest stage against example.com and
+wikipedia.org over real DNS and TLS; a live https page rendered in the running app on my own stack). I did not close P4: HTTP/2 and
+brotli are blocked on RFC data this session cannot reach (a network allowance was proposed and not approved), and S104-S110 have
+open items listed in the audit. I have not applied a scoping reading; that is the owner's call, with two options in the audit.
