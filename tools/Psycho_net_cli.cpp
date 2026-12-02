@@ -4,7 +4,9 @@
 //   pv-net [--timeout-ms N] [--max-redirects N] [--twice] [--body-bytes N] URL...
 #include "../engine/Psycho_encoding.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
+#include "../platform/Psycho_nettest.hpp"
 #include "../platform/Psycho_redirect.hpp"
+#include "../platform/Psycho_tls_policy.hpp"
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -37,6 +39,19 @@ std::string header(const HttpResponse &response, const char *name) {
 } // namespace
 
 namespace {
+// What the TLS layer recorded about a refused certificate, so a person (or a test) can see which one it was.
+void add_tls_failure(Json &out, const std::string &host) {
+  TlsFailure failure;
+  if (!tls_last_failure(host, failure)) return;
+  Json info = Json::make_object();
+  info.set("verdict", failure.verdict);
+  info.set("fingerprint", failure.fingerprint);
+  info.set("subject", failure.subject);
+  info.set("issuer", failure.issuer);
+  info.set("notBefore", failure.not_before);
+  info.set("notAfter", failure.not_after);
+  out.set("tlsFailure", std::move(info));
+}
 // A watchdog: if one URL takes far longer than its own time limit, say which one and where it was, then stop.
 // A fetch that cannot be bounded is a defect worth a line of output, not fifteen silent minutes.
 std::atomic<uint64_t> g_started{0};
@@ -67,7 +82,8 @@ void watchdog() {
 int main(int argc, char **argv) {
   int timeout_ms = 20000, max_redirects = 10, body_bytes = 0;
   bool twice = false, reload = false, policy_mode = false, dnt = false, strip_referrer = false, cookies = false;
-  std::string top_host, doh_mode = "off", doh_template;
+  bool nettest = false;
+  std::string top_host, doh_mode = "off", doh_template, cache_file;
   std::vector<std::string> blocked;
   std::vector<std::string> urls;
   for (int i = 1; i < argc; ++i) {
@@ -82,12 +98,57 @@ int main(int argc, char **argv) {
     else if (arg == "--strip-referrer") strip_referrer = true;
     else if (arg == "--cookies") cookies = true;
     else if (arg == "--reload") reload = true;
+    // --nettest [URL]: the six stages behind psychovault://nettest, against URL (default https://example.com/).
+    else if (arg == "--nettest") nettest = true;
+    else if (arg == "--cache-file" && i + 1 < argc) cache_file = argv[++i];
+    // --allow-cert HOST:FINGERPRINT:VERDICT (verdict: untrusted, expired or wrong-name) is what a person's "proceed anyway" does.
+    else if (arg == "--allow-cert" && i + 1 < argc) {
+      const std::string spec = argv[++i];
+      const size_t a = spec.find(':'), b = spec.rfind(':');
+      if (a == std::string::npos || b == a) { std::cerr << "--allow-cert wants HOST:FINGERPRINT:VERDICT\n"; return 2; }
+      const std::string verdict = spec.substr(b + 1);
+      cert_exceptions().allow(spec.substr(0, a), spec.substr(a + 1, b - a - 1),
+                              verdict == "expired" ? CertVerdict::Expired : verdict == "wrong-name" ? CertVerdict::WrongName : CertVerdict::Untrusted);
+    }
     else if (arg == "--doh-mode" && i + 1 < argc) doh_mode = argv[++i];
     else if (arg == "--doh-template" && i + 1 < argc) doh_template = argv[++i];
     else if (arg == "--no-cache") own_cache_enable(false);
     else if (arg == "--top-host" && i + 1 < argc) top_host = argv[++i];
     else if (arg == "--block-host" && i + 1 < argc) blocked.push_back(argv[++i]);
     else urls.push_back(arg);
+  }
+  if (nettest) {
+    // The stages measure the browser's own stack, so it is switched on for this run.
+    set_own_stack_enabled(true);
+    NettestTarget target;
+    if (!urls.empty()) {
+      const auto parsed = parse_url(urls[0]);
+      if (!parsed || !parsed->network()) { std::cerr << "--nettest wants an http or https address\n"; return 2; }
+      target.scheme = parsed->scheme;
+      target.host = parsed->host;
+      target.port = int(parsed->effective_port());
+      target.path = parsed->path.empty() ? "/" : parsed->path;
+    }
+    target.timeout_ms = timeout_ms;
+    set_own_stack_dns(doh_mode, doh_template, true);
+    NetworkPolicy np;
+    np.user_agent = "PsychoVault-net/0.1";
+    struct Stage { const char *name; ProbeOutcome (*run)(const NetworkPolicy &, const NettestTarget &); };
+    const Stage stages[] = {{"dns", nettest_dns}, {"tcp", nettest_tcp}, {"tls", nettest_tls}, {"http", nettest_http}, {"proxy", nettest_proxy}, {"dns-leak", nettest_dns_leak}};
+    Json all = Json::make_array();
+    int failed = 0;
+    for (const Stage &stage : stages) {
+      const ProbeOutcome outcome = stage.run(np, target);
+      Json item = Json::make_object();
+      item.set("stage", std::string(stage.name));
+      item.set("ok", outcome.ok && outcome.unavailable.empty());
+      item.set("detail", outcome.detail);
+      if (!outcome.unavailable.empty()) item.set("unavailable", outcome.unavailable);
+      all.array.push_back(std::move(item));
+      if (!(outcome.ok && outcome.unavailable.empty())) ++failed;
+    }
+    std::cout << all.dump() << "\n";
+    return failed ? 1 : 0;
   }
   if (urls.empty()) {
     std::cerr << "usage: pv-net [--timeout-ms N] [--max-redirects N] [--twice] [--body-bytes N] URL...\n";
@@ -103,6 +164,7 @@ int main(int argc, char **argv) {
   network_policy.block_ads = !blocked.empty();  // the host list only applies while the blocker is on
   network_policy.top_level_host = top_host;
   if (cookies) network_policy.cookies = &jar;
+  if (!cache_file.empty()) own_cache_load(cache_file);   // the disk tier, across processes
   g_limit_ms = timeout_ms;
   std::thread(watchdog).detach();
   DnsResolver resolver(system_dns_seams());
@@ -141,7 +203,7 @@ int main(int argc, char **argv) {
         out.set("cacheHits", double(cache.hits));
         out.set("cacheRevalidated", double(cache.revalidated));
         out.set("cacheStored", double(cache.stored));
-        if (!got.ok) { out.set("error", got.error); ++failures; }
+        if (!got.ok) { out.set("error", got.error); add_tls_failure(out, parsed->host); ++failures; }
         if (body_bytes > 0) out.set("bodyPrefix", got.text.substr(0, size_t(body_bytes)));
         std::cout << out.dump() << "\n";
         continue;
@@ -170,6 +232,7 @@ int main(int argc, char **argv) {
         out.set("ok", false);
         out.set("errorCode", result.error_code.empty() ? result.last.error_code : result.error_code);
         out.set("error", result.error.empty() ? result.last.error : result.error);
+        add_tls_failure(out, request.host);
         ++failures;
       } else {
         const HttpResponse &response = result.last.response;
@@ -196,5 +259,6 @@ int main(int argc, char **argv) {
     }
   }
   g_started = 0;
+  if (!cache_file.empty()) own_cache_save(cache_file);
   return failures ? 1 : 0;
 }

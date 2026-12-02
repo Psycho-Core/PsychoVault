@@ -4,6 +4,7 @@
 #endif
 #include "Psycho_dns.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -306,6 +307,11 @@ bool DnsResolver::resolve_for_connection(const std::string &name, bool via_proxy
   return resolve(name, out, failure);
 }
 
+namespace {
+std::atomic<uint64_t> g_system_lookups{0};
+} // namespace
+uint64_t system_dns_lookups() { return g_system_lookups.load(); }
+
 DnsResolver::Seams system_dns_seams() {
   DnsResolver::Seams seams;
   seams.now_ms = [] {
@@ -313,6 +319,7 @@ DnsResolver::Seams system_dns_seams() {
                         std::chrono::steady_clock::now().time_since_epoch()).count());
   };
   seams.system = [](const std::string &name, std::vector<IpAddress> &out, DnsFailure &failure) {
+    ++g_system_lookups;
 #ifdef _WIN32
     WSADATA data;
     WSAStartup(MAKEWORD(2, 2), &data);

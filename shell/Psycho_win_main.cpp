@@ -18,6 +18,9 @@
 #include "../runtime/vault/Psycho_vault_service.hpp"
 #include "../runtime/apphost/Psycho_apphost.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
+#include "../platform/Psycho_net_errors.hpp"
+#include "../platform/Psycho_nettest.hpp"
+#include "../platform/Psycho_tls_policy.hpp"
 #include "../runtime/diagnostics/Psycho_diagnostics_page.hpp"
 #include "../runtime/content/Psycho_content.hpp"
 #include "../runtime/crash/Psycho_crash.hpp"
@@ -120,6 +123,8 @@ static std::unique_ptr<rt::WebContents> make_tab_contents(int tab_id) {
 }
 struct Tab {
   int id;
+  // What a failed load means to a person (see platform/Psycho_net_errors.hpp), filled when the load fails.
+  std::string error_title, error_detail, error_code;
   std::string url, title = "New Tab";
   std::unique_ptr<rt::WebContents> web;
   rt::WebContents &nav() {
@@ -713,15 +718,33 @@ void Session::run() {
   Host::Fetcher fetcher = [&](const std::string &link, ResourceType type) {
     auto parsed = parse_url(link);
     if (const std::string diagnostics = diagnostics_page_name(link); !diagnostics.empty()) {
-      // S038: no probe adapters are wired in P1, so nettest reports every stage
-      // as unavailable. The real network stages arrive with P4.
+      // The six nettest stages run the same code a page load uses (see platform/Psycho_nettest.hpp), under this
+      // tab's network policy, so a proxy, a VPN or DNS over HTTPS changes what they measure.
       Resource resource;
       resource.url = parsed->href();
       resource.mime = "text/html; charset=utf-8";
       resource.ok = true;
       resource.status = 200;
       if (diagnostics == "nettest") {
-        resource.text = rt::render_nettest_page(rt::DiagnosticsService({}).run_nettest());
+        rt::DiagnosticsService::Seams probes;
+        auto adapt = [this](ProbeOutcome (*probe)(const NetworkPolicy &, const NettestTarget &)) {
+          return std::function<rt::DiagnosticProbeResult()>([this, probe] {
+            const ProbeOutcome outcome = probe(policy, NettestTarget{});
+            // A probe that cannot run at all (no TLS provider) is reported as unavailable, never as a pass.
+            if (!outcome.unavailable.empty()) throw std::runtime_error(outcome.unavailable);
+            rt::DiagnosticProbeResult result;
+            result.ok = outcome.ok;
+            result.detail = outcome.detail;
+            return result;
+          });
+        };
+        probes.dns = adapt(nettest_dns);
+        probes.tcp = adapt(nettest_tcp);
+        probes.tls = adapt(nettest_tls);
+        probes.http = adapt(nettest_http);
+        probes.proxy = adapt(nettest_proxy);
+        probes.dns_leak = adapt(nettest_dns_leak);
+        resource.text = rt::render_nettest_page(rt::DiagnosticsService(std::move(probes)).run_nettest());
       } else {
         rt::DiagnosticsService::Seams seams;
         if (g_version_known) {
@@ -1107,7 +1130,7 @@ struct Browser {
       const std::string what = task.payload.str("what");
       if (what == "history") profile.clear_history();
       else if (what == "cookies") { cookies.clear(); profile.cookies = cookies.to_json(); }
-      else if (what == "siteData") { std::lock_guard<std::mutex> state_lock(profile_state_mutex); local_storage.clear_all(); own_cache_clear(); }
+      else if (what == "siteData") { std::lock_guard<std::mutex> state_lock(profile_state_mutex); local_storage.clear_all(); own_cache_clear(); std::error_code ignored; std::filesystem::remove(profile.directory + "/http-cache.json", ignored); }
       else if (what == "tabs") { profile.session_tabs.clear(); profile.session_pinned.clear(); profile.session_muted.clear(); }
       else if (what == "downloads") downloads.clear_finished();
       else return true;
@@ -1584,7 +1607,11 @@ struct Browser {
   ~Browser() {
     stop_all_sessions();
     profile.clear_running_marker();
+    if (own_stack_enabled() && !private_mode && !profile.clear_on_exit)
+      own_cache_save(profile.directory + "/http-cache.json");
     if (profile.clear_on_exit && !private_mode) {
+      std::error_code ignored;
+      std::filesystem::remove(profile.directory + "/http-cache.json", ignored);
       // "Clear on exit" is a choice: "cache" empties what sites stored (their local storage); "all" also
       // clears history, cookies and the finished downloads.
       const std::string mode = profile.extra_settings.str("clearOnExit", "all");
@@ -2393,6 +2420,42 @@ struct Browser {
     rt::Error error;
     tab.web->commit(title, "", error);
   }
+  // A page failed to load: say what happened in plain words, and for a certificate problem offer the one deliberate
+  // way past it (never for a site that asked for https only, and never for a revoked certificate).
+  void note_load_failure(Tab &tab) {
+    std::string host;
+    if (auto parsed = parse_url(tab.url)) host = parsed->host;
+    const NetErrorInfo info = describe_net_error("", tab.error, host);
+    tab.error_title = info.title;
+    tab.error_detail = info.detail;
+    tab.error_code = info.code;
+    if (info.code.rfind("tls.cert-", 0) != 0 || host.empty() || &tab != &current()) return;
+    TlsFailure failure;
+    if (!tls_last_failure(host, failure)) return;  // the system's own stack served this load: it has no override to offer
+    const bool hard = https && https->requires_https(host);
+    const bool may = !hard && failure.verdict != "revoked" && failure.verdict != "other";
+    std::string message = "PsychoVault could not verify that " + host + " is who it says it is.\n\n" + info.detail + "\n\n";
+    if (!failure.subject.empty()) message += "Certificate issued to: " + failure.subject + "\n";
+    if (!failure.issuer.empty()) message += "Issued by: " + failure.issuer + "\n";
+    if (!failure.not_after.empty()) message += "Valid from " + failure.not_before + " to " + failure.not_after + "\n";
+    if (!failure.fingerprint.empty()) message += "Fingerprint (SHA-256): " + failure.fingerprint.substr(0, 32) + "...\n";
+    if (hard) message += "\nThis site asked to be reached only over a secure connection, so this cannot be bypassed.";
+    else if (!may) message += "\nThis certificate cannot be trusted and there is no way to go on.";
+    else message += "\nIf you go on, anyone on the network could read or change what you send and receive. Only do this if you know why the certificate is wrong. The choice lasts until you quit and covers only this certificate.";
+    const std::string fingerprint = failure.fingerprint, verdict_text = failure.verdict;
+    const int tab_id = tab.id;
+    std::vector<std::string> buttons{"Back to safety"};
+    if (may) buttons.push_back("Proceed to " + host + " (unsafe)");
+    show_frame_dialog("confirm", "Your connection is not private", message, std::move(buttons),
+                      [this, host, fingerprint, verdict_text, tab_id](int button, const std::string &) {
+                        if (button != 1) return;
+                        const CertVerdict verdict = verdict_text == "expired" ? CertVerdict::Expired : verdict_text == "wrong-name" ? CertVerdict::WrongName : CertVerdict::Untrusted;
+                        if (!cert_exceptions().allow(host, fingerprint, verdict)) return;
+                        status = "Going on to " + host + " past a certificate failure (this certificate only, until you quit)";
+                        for (size_t i = 0; i < tabs.size(); ++i)
+                          if (tabs[i].id == tab_id) { navigate_in(int(i), tabs[i].url, false); break; }
+                      });
+  }
   void nav_fail(Tab &tab, const std::string &message) {
     if (!tab.web || !tab.web->pending()) return;
     rt::Error error;
@@ -2456,17 +2519,34 @@ struct Browser {
       } else {
         const bool failed = !tab.error.empty();
         const double card_width = std::min(760.0, std::max(320.0, double(width) - 64));
-        const double card_height = 176;
+        const double card_height = 176;  // title, up to four lines of reason, and the retry hint
         Rect card{(width - card_width) / 2, (height - card_height) / 2,
                   card_width, card_height};
         c.fill(card, PANEL);
         c.stroke(card, BORDER);
         c.text(card.x + 28, card.y + 26,
-               failed ? "This page didn't load" : "Starting PsychoVault...",
+               failed ? (tab.error_title.empty() ? std::string("This page didn't load") : tab.error_title) : std::string("Starting PsychoVault..."),
                22, failed ? 0xfff87171 : TEXT, true);
         if (failed) {
-          c.text(card.x + 28, card.y + 66, tab.error, 13, MUTED);
-          c.text(card.x + 28, card.y + 112,
+          // The plain-language reason (with its stage), wrapped to the card; the raw text stays in the status bar.
+          const std::string &reason = tab.error_detail.empty() ? tab.error : tab.error_detail;
+          const size_t per_line = std::max<size_t>(30, size_t(card_width / 7.2));
+          double line_y = card.y + 66;
+          size_t at = 0;
+          int lines = 0;
+          while (at < reason.size() && lines < 4) {
+            size_t take = std::min(per_line, reason.size() - at);
+            if (at + take < reason.size()) {
+              const size_t space = reason.rfind(' ', at + take);
+              if (space != std::string::npos && space > at) take = space - at;
+            }
+            c.text(card.x + 28, line_y, reason.substr(at, take), 13, MUTED);
+            at += take;
+            while (at < reason.size() && reason[at] == ' ') ++at;
+            line_y += 18;
+            ++lines;
+          }
+          c.text(card.x + 28, card.y + 140,
                  "Press Ctrl+R to retry, or Ctrl+T to open a new tab.",
                  13, TEXT);
         } else {
@@ -5959,6 +6039,7 @@ static LRESULT wndproc_inner(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       const bool old_loading = tab->loading, old_recorded = tab->recorded;
       if (!up->error.empty()) {
         tab->error = up->error;
+        b->note_load_failure(*tab);
         b->nav_fail(*tab, up->error);
         tab->loading = false;
         if (tab == &b->current())
@@ -6727,6 +6808,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
   if (command.own_net || b.profile.extra_settings.flag("ownNetwork")) set_own_stack_enabled(true);
   // DNS over HTTPS (Settings > Privacy): the mode and the server template, for names my own stack looks up.
   set_own_stack_dns(b.profile.extra_settings.str("doh", "off"), b.profile.extra_settings.str("dohTemplate", ""));
+  // The cache's disk tier: only for a normal (not private) window with my own stack on.
+  if (own_stack_enabled() && !private_mode) own_cache_load(b.profile.directory + "/http-cache.json");
   if (!command.no_chrome && (command.chrome || !command.smoke || command.smoke_settings)) b.enable_chrome();
   b.start_tick = GetTickCount();
   if (smoke && !capture.empty() && (command.smoke_chrome || command.smoke_settings)) {

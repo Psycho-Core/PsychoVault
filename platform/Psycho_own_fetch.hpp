@@ -4,6 +4,7 @@
 // for (the --own-net switch), so the browser keeps using WinHTTP until this path has earned its place.
 #pragma once
 #include "Psycho_cache.hpp"
+#include "Psycho_dns.hpp"
 #include "Psycho_network.hpp"
 
 namespace pv {
@@ -19,6 +20,13 @@ struct OwnCacheStats { uint64_t hits = 0, revalidated = 0, stored = 0, entries =
 OwnCacheStats own_cache_stats();
 void own_cache_clear();
 void own_cache_enable(bool enabled);  // on by default with the stack
+// The disk tier: one JSON file. Loading ignores a missing, damaged or oversized file; saving writes atomically, keeps at most
+// `max_bytes` (newest first) and nothing older than `max_age_days`. Returns the number of entries read or written.
+size_t own_cache_load(const std::string &path);
+// The stack's own name resolution (DoH included, as configured), for diagnostics. Bypasses the TTL cache.
+bool own_stack_resolve(const std::string &name, std::vector<IpAddress> &out, DnsFailure &failure);
+std::string own_stack_dns_description();   // "system DNS", "DNS over HTTPS (secure)", ...
+size_t own_cache_save(const std::string &path, size_t max_bytes = 48u * 1024 * 1024, double max_age_days = 14);
 // A request that must not be answered from the cache (a reload): it goes to the server and refreshes the entry.
 // RequestOptions has no such field, so the switch is per call through this thread-local flag.
 void own_fetch_bypass_cache(bool bypass);

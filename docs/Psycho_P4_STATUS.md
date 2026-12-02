@@ -214,3 +214,64 @@ twice per name, which used the whole 6-second request limit before it could fall
 an unreachable server once and then leaving it alone for 30 seconds (unit-tested with a fake clock; secure mode
 fails at once in that window and never falls back to plain DNS). The 28-test loopback suite then passed on Windows
 (in 15.7 s there, because the dead-server cases wait out real timeouts; 5 s on Linux).
+
+## S110 and the TLS policy (commit following 842ab23)
+
+**What a person sees on a failed load.** The native failure card now shows the S111 title and the plain-language
+reason with its stage ("Can't find that site ... (Stage: name lookup.)"), wrapped; the WinHTTP error numbers
+(12007, 12002, 12029, 12037, 12038, 12175 ...) and the redirect messages classify onto the same codes.
+
+**Certificate failures.** The TLS layer now returns a *verdict* (wrong name, expired, untrusted, revoked, other)
+and records what it saw (subject, issuer, validity dates, SHA-256 fingerprint). The shell shows a dialog "Your
+connection is not private" with that detail and plain risk copy, and two buttons: "Back to safety" and "Proceed
+to HOST (unsafe)". Proceeding adds an **exception for this host, this one certificate (by fingerprint) and this
+kind of failure, held in memory until the browser quits**, then reloads. Never offered, and refused again if asked
+for: a revoked certificate, an unclassified failure, and **any host that has sent Strict-Transport-Security**
+(RFC 6797). A different certificate, a different host or a different kind of failure meets the refusal again.
+
+**TLS policy.** A floor of TLS 1.2 is now explicit (SSL 3.0, TLS 1.0 and 1.1 are never offered, whatever the system
+default allows). One credentials handle is shared by all connections, which is what lets Schannel resume a session
+instead of repeating the whole handshake.
+
+Evidence: 21 Linux checks of the exception and decision rules (default refusal; case-insensitive host and
+fingerprint; another host, certificate or verdict refused; revoked/other/accept never storable; 256-entry bound
+with the oldest evicted; the failure record per host bounded to 64) and of the new classifications; three Windows
+tests that start a **local HTTPS server with a self-signed certificate** and run `pv-net` against it (refused with
+`tls.cert-untrusted` and the real fingerprint, subject and dates; let through by an exception for exactly that
+certificate; still refused for another fingerprint, another verdict or another host). **Not tested:** the dialog
+itself and the reload after "Proceed" (shell code, compile-checked only); that Schannel actually resumes sessions
+(no measurement was made); the TLS 1.2 floor against a real TLS 1.0-only server (a badssl.com check is in the
+live step but unobserved until the run). The address bar shows no "not secure" mark for an overridden page yet;
+the status line says so once.
+
+## Found while closing P4: the nettest page had no probes at all
+
+`psychovault://nettest` is named in the exit gate, and its six stages (dns, tcp, tls, http, proxy, dns-leak) had **no
+probe wired in the shell**: it printed "no network adapter is wired for this stage" for every stage, with a comment
+that "the real network stages arrive with P4". They are now real (`platform/Psycho_nettest.*`), run under the tab's
+own network policy by the same code a page load uses, and each says what it measured and what it could not see:
+
+- **dns:** resolves the test host through the stack's own resolver (DoH if on) and shows addresses and time; with a
+  proxy configured it says the proxy does the lookup and measures nothing.
+- **tcp:** connects to the first address (or to the proxy when one carries the traffic) and shows the time.
+- **tls:** a real handshake with the certificate subject it trusted, or the exact failure and its code; plain-http
+  targets say there is no TLS to test; a build without a TLS provider reports the stage as *unavailable*, never as a pass.
+- **http:** a real GET through the browser's request path, with status, bytes, time and which stack served it.
+- **proxy:** with no proxy it says so plainly (nothing tested); with one it fetches through the tunnel and reports it.
+- **dns-leak:** with a proxy, requests an invented name through it and counts how many times *this browser* asked
+  the operating system about that name (the detector was shown to move when a lookup is made). It says in the result
+  that it cannot see what the proxy or the network's resolvers do, so it is **not proof against a leak elsewhere**.
+
+Evidence: 8 unit checks (a real SOCKS5 proxy on loopback for the proxy and leak stages; bypass and fail-closed cases)
+and 4 real-socket tests of the six stages through `pv-net --nettest` (a working server, an unresolvable name, a closed
+port, a 404, TLS unavailable on Linux, and on Windows the self-signed certificate refused and then allowed). CI now has
+a **strict** step: every stage against `https://example.com/` and `https://www.wikipedia.org/` over real DNS and
+Schannel, three attempts each, failing the build if a target never passes all six. **Not tested:** the nettest *page*
+inside the running app (the adapter that feeds these probes to the page is compile-checked only; its rendering was
+not looked at).
+
+Also in this round: the TLS handshake now has a hard overall deadline (a badssl.com handshake had overrun a 20 s
+limit by three seconds); and the cache has a **disk tier** (`http-cache.json` in the profile: base64 bodies, at most
+48 MB newest first, nothing older than 14 days, loaded at start and saved at exit for a normal window with my stack
+on, never for a private window, deleted by clearing site data and by clear-on-exit; tested across two real
+processes: the second never reached the server).

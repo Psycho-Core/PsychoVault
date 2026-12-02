@@ -339,6 +339,24 @@ class NetCli(unittest.TestCase):
         first, second = [json.loads(l) for l in done.stdout.splitlines()]
         self.assertEqual((second["cacheHits"], self.count("/cached?reload")), (0, 2))
 
+    def test_the_disk_tier_carries_the_cache_across_processes(self):
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "http-cache.json")
+        url = f"http://127.0.0.1:{self.port}/cached?disk"
+        first = subprocess.run([str(NET), "--policy", "--cache-file", path, url], capture_output=True, text=True, timeout=60)
+        out1 = json.loads(first.stdout.splitlines()[0])
+        self.assertEqual((out1["cacheHits"], out1["cacheStored"]), (0, 1))
+        self.assertTrue(os.path.getsize(path) > 0)
+        second = subprocess.run([str(NET), "--policy", "--cache-file", path, url], capture_output=True, text=True, timeout=60)
+        out2 = json.loads(second.stdout.splitlines()[0])
+        self.assertEqual((out2["cacheHits"], out2["bodyBytes"], out2["status"]), (1, len(b"cacheable body"), 200))
+        self.assertEqual(self.count("/cached?disk"), 1)     # the second process never reached the server
+        # A damaged or missing file is simply an empty cache.
+        open(path, "w").write("{ this is not json")
+        third = subprocess.run([str(NET), "--policy", "--cache-file", path, url], capture_output=True, text=True, timeout=60)
+        self.assertEqual(json.loads(third.stdout.splitlines()[0])["cacheHits"], 0)
+        self.assertEqual(self.count("/cached?disk"), 2)
+
     def test_the_cache_can_be_switched_off(self):
         done = subprocess.run([str(NET), "--policy", "--twice", "--no-cache", f"http://127.0.0.1:{self.port}/cached?off"], capture_output=True, text=True, timeout=60)
         first, second = [json.loads(l) for l in done.stdout.splitlines()]
@@ -383,10 +401,126 @@ class NetCli(unittest.TestCase):
         out, code = self.doh_fetch("automatic", dead, f"http://localhost:{self.port}/plain")
         self.assertEqual((code, out["ok"]), (0, True), out)
 
+    # ---- the six stages behind psychovault://nettest, run against the loopback server.
+    def nettest(self, url, *extra):
+        done = subprocess.run([str(NET), "--nettest", "--timeout-ms", "4000", *extra, url], capture_output=True, text=True, timeout=90)
+        return {stage["stage"]: stage for stage in json.loads(done.stdout.splitlines()[0])}, done.returncode
+
+    def test_nettest_stages_pass_against_a_working_server_and_say_what_they_measured(self):
+        stages, code = self.nettest(f"http://127.0.0.1:{self.port}/plain")
+        self.assertEqual(code, 0, stages)
+        self.assertEqual(list(stages), ["dns", "tcp", "tls", "http", "proxy", "dns-leak"])
+        self.assertTrue(all(stage["ok"] for stage in stages.values()))
+        self.assertIn("127.0.0.1", stages["dns"]["detail"])
+        self.assertIn("TCP connected", stages["tcp"]["detail"])
+        self.assertIn("answered 200", stages["http"]["detail"])
+        self.assertIn(f"{len(BODY)} bytes", stages["http"]["detail"])
+        self.assertIn("my own stack", stages["http"]["detail"])
+        self.assertIn("No proxy", stages["proxy"]["detail"])
+        self.assertIn("plain http", stages["tls"]["detail"])
+
+    def test_nettest_names_the_stage_that_fails(self):
+        stages, code = self.nettest("http://no-such-host.invalid/")
+        self.assertEqual(code, 1)
+        self.assertFalse(stages["dns"]["ok"])
+        self.assertIn("did not resolve", stages["dns"]["detail"])
+        self.assertFalse(stages["tcp"]["ok"] or stages["http"]["ok"])
+        stages, code = self.nettest("http://127.0.0.1:9/")        # nothing listens here
+        self.assertTrue(stages["dns"]["ok"])
+        self.assertFalse(stages["tcp"]["ok"])
+        self.assertIn("no TCP connection", stages["tcp"]["detail"])
+        stages, code = self.nettest(f"http://127.0.0.1:{self.port}/missing")
+        self.assertTrue(stages["tcp"]["ok"])
+        self.assertFalse(stages["http"]["ok"])
+        self.assertIn("HTTP 404", stages["http"]["detail"])
+
+    @unittest.skipIf(sys.platform == "win32", "Linux has no TLS provider; Windows tests TLS with a certificate below")
+    def test_nettest_tls_is_unavailable_rather_than_a_pass_without_a_provider(self):
+        stages, code = self.nettest("https://127.0.0.1:1/")
+        self.assertEqual(code, 1)
+        self.assertFalse(stages["tls"]["ok"])
+
     def test_not_a_web_address(self):
         done = subprocess.run([str(NET), "ftp://example.com/"], capture_output=True, text=True, timeout=30)
         out = json.loads(done.stdout.splitlines()[0])
         self.assertEqual((done.returncode, out["errorCode"]), (1, "net.invalid-request"))
+
+
+def find_openssl():
+    for candidate in (os.environ.get("OPENSSL"), "openssl", r"C:\Program Files\Git\usr\bin\openssl.exe", r"C:\Program Files\Git\mingw64\bin\openssl.exe"):
+        if not candidate:
+            continue
+        try:
+            subprocess.run([candidate, "version"], capture_output=True, check=True, timeout=20)
+            return candidate
+        except Exception:
+            continue
+    return None
+
+
+@unittest.skipUnless(sys.platform == "win32" and find_openssl(), "needs Schannel (Windows) and an openssl to make a certificate")
+class CertificateOverride(unittest.TestCase):
+    """A local HTTPS server with a self-signed certificate: refused by default, reachable only by an explicit,
+    certificate-specific exception."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ssl, tempfile
+        cls.dir = tempfile.mkdtemp()
+        openssl = find_openssl()
+        key, crt = os.path.join(cls.dir, "k.pem"), os.path.join(cls.dir, "c.pem")
+        subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt, "-days", "2",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], capture_output=True, check=True, timeout=60)
+        out = subprocess.run([openssl, "x509", "-in", crt, "-noout", "-fingerprint", "-sha256"], capture_output=True, text=True, check=True, timeout=30).stdout
+        cls.fingerprint = out.split("=", 1)[1].strip().replace(":", "").lower()
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(crt, key)
+        cls.server.socket = context.wrap_socket(cls.server.socket, server_side=True)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def fetch(self, *extra):
+        done = subprocess.run([str(NET), "--timeout-ms", "8000", *extra, f"https://localhost:{self.port}/plain"], capture_output=True, text=True, timeout=60)
+        return json.loads(done.stdout.splitlines()[0]), done.returncode
+
+    def test_a_self_signed_certificate_is_refused_and_described(self):
+        out, code = self.fetch()
+        self.assertEqual((code, out["ok"], out["errorCode"]), (1, False, "tls.cert-untrusted"), out)
+        info = out["tlsFailure"]
+        self.assertEqual((info["verdict"], info["fingerprint"], info["subject"]), ("untrusted", self.fingerprint, "localhost"))
+        self.assertTrue(info["notAfter"] > info["notBefore"])
+
+    def test_nettest_tls_stage_reports_the_certificate_problem_and_passes_with_an_exception(self):
+        def stages(*extra):
+            done = subprocess.run([str(NET), "--nettest", "--timeout-ms", "8000", *extra, f"https://localhost:{self.port}/plain"], capture_output=True, text=True, timeout=90)
+            return {s["stage"]: s for s in json.loads(done.stdout.splitlines()[0])}, done.returncode
+        refused, code = stages()
+        self.assertEqual(code, 1)
+        self.assertTrue(refused["dns"]["ok"] and refused["tcp"]["ok"])
+        self.assertFalse(refused["tls"]["ok"])
+        self.assertIn("tls.cert-untrusted", refused["tls"]["detail"])
+        allowed, code = stages("--allow-cert", f"localhost:{self.fingerprint}:untrusted")
+        self.assertEqual(code, 0, allowed)
+        self.assertIn('issued to "localhost"', allowed["tls"]["detail"])
+        self.assertIn("overridden", allowed["tls"]["detail"])
+
+    def test_an_exception_for_this_certificate_lets_it_through(self):
+        out, code = self.fetch("--allow-cert", f"localhost:{self.fingerprint}:untrusted")
+        self.assertEqual((code, out["ok"], out["status"], out["bodyBytes"]), (0, True, 200, len(BODY)), out)
+
+    def test_an_exception_for_another_certificate_or_kind_of_failure_does_not(self):
+        wrong_cert = "00" * 32
+        out, code = self.fetch("--allow-cert", f"localhost:{wrong_cert}:untrusted")
+        self.assertEqual((code, out["ok"], out["errorCode"]), (1, False, "tls.cert-untrusted"))
+        out, code = self.fetch("--allow-cert", f"localhost:{self.fingerprint}:expired")
+        self.assertEqual((code, out["ok"], out["errorCode"]), (1, False, "tls.cert-untrusted"))
+        out, code = self.fetch("--allow-cert", f"otherhost:{self.fingerprint}:untrusted")
+        self.assertEqual((code, out["ok"]), (1, False))
 
 
 if __name__ == "__main__":

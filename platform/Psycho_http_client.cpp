@@ -256,7 +256,7 @@ ConnectionPool::Connector make_connector(DnsResolver &resolver) {
       auto base = std::make_unique<SocketStream>(std::move(socket));
       if (key.scheme != "https") return base;
       net_stage("TLS handshake");
-      auto tls = TlsStream::open(*base, key.host, attempt_error);
+      auto tls = TlsStream::open(*base, key.host, attempt_error, timeout_ms);
       if (!tls) {
         {
           std::string code = classify_message(attempt_error);

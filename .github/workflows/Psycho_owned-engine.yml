@@ -59,6 +59,25 @@ jobs:
             foreach ($line in (Get-Content build/net-cli-tests.txt)) { Write-Host "::error title=Network stack tests::$line" }
             exit $LASTEXITCODE
           }
+      - name: P4 exit gate - every nettest stage against the real internet (S113)
+        shell: pwsh
+        run: |
+          # The six stages behind psychovault://nettest (dns, tcp, tls, http, proxy, dns-leak), run by the same code, against
+          # real servers over real DNS and TLS. The internet is not mine, so each target gets three attempts; a target that
+          # never passes all six stages in three attempts fails the build.
+          $failed = @()
+          foreach ($target in 'https://example.com/', 'https://www.wikipedia.org/') {
+            $passed = $false
+            for ($attempt = 1; $attempt -le 3 -and -not $passed; $attempt++) {
+              $out = .\build\pv-net.exe --nettest --timeout-ms 15000 $target
+              $code = $LASTEXITCODE
+              "$target attempt ${attempt}: exit $code" | Tee-Object -Append build/nettest-gate.txt
+              $out | Tee-Object -Append build/nettest-gate.txt
+              if ($code -eq 0) { $passed = $true } else { Start-Sleep -Seconds 5 }
+            }
+            if (-not $passed) { $failed += $target }
+          }
+          if ($failed.Count -gt 0) { throw "nettest did not pass every stage for: $($failed -join ', ')" }
       - name: Run my network stack against the live internet (S113, report only)
         shell: pwsh
         continue-on-error: true
@@ -66,7 +85,7 @@ jobs:
           # Real servers, real DNS, real TLS through Schannel, real redirects and compression. The internet is
           # not under my control, so a failure here is a report to read, not a reason to stop the build; the
           # output is one JSON object per fetch.
-          .\build\pv-net.exe --timeout-ms 20000 --twice --body-bytes 80 http://example.com/ https://example.com/ https://www.iana.org/ https://en.wikipedia.org/ https://www.wikipedia.org/ https://httpbin.org/gzip https://httpbin.org/redirect/3 https://expired.badssl.com/ https://wrong.host.badssl.com/ https://self-signed.badssl.com/ 2>&1 | Tee-Object build/net-live.txt
+          .\build\pv-net.exe --timeout-ms 20000 --twice --body-bytes 80 http://example.com/ https://example.com/ https://www.iana.org/ https://en.wikipedia.org/ https://www.wikipedia.org/ https://httpbin.org/gzip https://httpbin.org/redirect/3 https://expired.badssl.com/ https://wrong.host.badssl.com/ https://self-signed.badssl.com/ https://tls-v1-0.badssl.com:1010/ https://tls-v1-1.badssl.com:1011/ https://tls-v1-2.badssl.com:1012/ 2>&1 | Tee-Object build/net-live.txt
           Write-Host "pv-net exit code: $LASTEXITCODE"
       - name: Run my network stack against a wide set of popular sites (S113, report only)
         shell: pwsh
@@ -465,6 +484,29 @@ jobs:
             Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
           }
 
+      - name: P4 exit gate - a real page from the live network renders in the running app, on my stack
+        shell: pwsh
+        run: |
+          # The app, with my own network stack, opens https://example.com/ in a second tab: real DNS, real TLS, a real
+          # fetch, then my engine renders what came back. Three attempts, because the internet is not mine.
+          $result = $null
+          for ($attempt = 1; $attempt -le 3 -and -not $result; $attempt++) {
+            $profileDir = Join-Path $env:GITHUB_WORKSPACE "build/live-page-profile-$attempt"
+            Remove-Item -Recurse -Force $profileDir -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force build/captures | Out-Null
+            $capture = "build/captures/live-page-$attempt.png"
+            $proc = Start-Process -FilePath '.\build\PsychoVault.exe' -ArgumentList @('--own-net','--smoke','--smoke-bridge-url','https://example.com/','--capture',$capture,'--profile',$profileDir) -PassThru
+            if (-not $proc.WaitForExit(120000)) { try { $proc.Kill($true) } catch {}; $proc.WaitForExit() }
+            "attempt ${attempt}: exit $($proc.ExitCode)" | Tee-Object -Append build/live-page.txt
+            if (Test-Path "$capture.flow.json") {
+              $report = Get-Content "$capture.flow.json" -Raw | ConvertFrom-Json
+              ($report | ConvertTo-Json -Compress) | Tee-Object -Append build/live-page.txt
+              if ($proc.ExitCode -eq 0 -and $report.result -eq 'passed' -and $report.actualUrl -like 'https://example.com*' -and $report.targetRendererReady -and -not $report.targetError -and $report.ownStack -and $report.ownStackRequests -ge 1) { $result = $report }
+            }
+            if (-not $result) { Start-Sleep -Seconds 5 }
+          }
+          if (-not $result) { throw 'a live https page did not render in the running app on my own stack' }
+          Write-Host "LIVE PAGE: '$($result.targetTitle)' rendered from $($result.actualUrl) through my stack ($($result.ownStackRequests) requests)"
       - name: Prove my single executable launches an isolated renderer child
         shell: pwsh
         run: |

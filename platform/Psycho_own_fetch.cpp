@@ -117,6 +117,39 @@ void own_cache_clear() {
   std::lock_guard<std::mutex> lock(stack().cache_mutex);
   stack().cache.clear();
 }
+bool own_stack_resolve(const std::string &name, std::vector<IpAddress> &out, DnsFailure &failure) {
+  Stack &s = stack();
+  s.resolver.flush();
+  return s.resolver.resolve(name, out, failure);
+}
+std::string own_stack_dns_description() {
+  const DohConfig config = doh_config();
+  if (config.mode == DohMode::Secure) return "DNS over HTTPS (secure)";
+  if (config.mode == DohMode::Automatic && !config.template_url.empty()) return "DNS over HTTPS (automatic, falls back to system DNS)";
+  return "system DNS";
+}
+size_t own_cache_load(const std::string &path) {
+  std::string text;
+  try { text = read_text_file(path); } catch (const std::exception &) { return 0; }
+  if (text.empty() || text.size() > 96u * 1024 * 1024) return 0;
+  const auto parsed = Json::parse(text, 96u * 1024 * 1024);
+  if (!parsed) return 0;
+  Stack &s = stack();
+  std::lock_guard<std::mutex> lock(s.cache_mutex);
+  s.cache.from_json(*parsed);
+  return s.cache.entries();
+}
+size_t own_cache_save(const std::string &path, size_t max_bytes, double max_age_days) {
+  Stack &s = stack();
+  Json snapshot;
+  {
+    std::lock_guard<std::mutex> lock(s.cache_mutex);
+    snapshot = s.cache.to_json(max_bytes, seconds_now(), max_age_days * 86400.0);
+  }
+  std::string error;
+  if (!write_file_atomic(path, snapshot.dump(), error)) return 0;
+  return snapshot.array.size();
+}
 OwnCacheStats own_cache_stats() {
   Stack &s = stack();
   std::lock_guard<std::mutex> lock(s.cache_mutex);

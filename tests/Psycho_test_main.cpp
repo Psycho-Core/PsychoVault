@@ -14,6 +14,8 @@
 #include "../platform/Psycho_http_client.hpp"
 #include "../platform/Psycho_redirect.hpp"
 #include "../platform/Psycho_net_errors.hpp"
+#include "../platform/Psycho_tls_policy.hpp"
+#include "../platform/Psycho_nettest.hpp"
 #include "../engine/Psycho_headers.hpp"
 #include "../platform/Psycho_cache.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
@@ -3329,6 +3331,80 @@ int main() {
     bad_template.template_url = "http://dns.example/dns-query";
     CHECK(!make_doh_lookup(bad_template, get, plain)("www.example.com", found, failure) && failure.message.find("https") != std::string::npos);
   }
+  // ---- P4/S110: what the TLS layer may do with a certificate it will not trust.
+  {
+    cert_exceptions().clear();
+    tls_clear_failures();
+    const std::string fp = "aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44";
+    CHECK(tls_decide(CertVerdict::Accept, "example.com", "") == CertDecision::Accept);
+    for (CertVerdict v : {CertVerdict::WrongName, CertVerdict::Expired, CertVerdict::Untrusted, CertVerdict::Revoked, CertVerdict::Other})
+      CHECK(tls_decide(v, "example.com", fp) == CertDecision::Refuse);                  // nothing is overridden by default
+    // An exception is for one host, one certificate and one kind of failure.
+    CHECK(cert_exceptions().allow("Example.COM", fp, CertVerdict::Expired));
+    CHECK(tls_decide(CertVerdict::Expired, "example.com", fp) == CertDecision::AcceptOverridden);
+    CHECK(tls_decide(CertVerdict::Expired, "EXAMPLE.com", "AA11BB22CC33DD44EE55FF66AA11BB22CC33DD44EE55FF66AA11BB22CC33DD44") == CertDecision::AcceptOverridden);   // case does not matter
+    CHECK(tls_decide(CertVerdict::Expired, "other.com", fp) == CertDecision::Refuse);                               // another host
+    CHECK(tls_decide(CertVerdict::Expired, "example.com", "00" + fp.substr(2)) == CertDecision::Refuse);            // another certificate
+    CHECK(tls_decide(CertVerdict::Untrusted, "example.com", fp) == CertDecision::Refuse);                           // another kind of failure
+    CHECK(tls_decide(CertVerdict::WrongName, "example.com", fp) == CertDecision::Refuse);
+    // Never overridable, whatever is asked.
+    CHECK(!cert_exceptions().allow("example.com", fp, CertVerdict::Revoked) && !cert_exceptions().allow("example.com", fp, CertVerdict::Other) &&
+          !cert_exceptions().allow("example.com", fp, CertVerdict::Accept));
+    CHECK(tls_decide(CertVerdict::Revoked, "example.com", fp) == CertDecision::Refuse);
+    CHECK(!cert_exceptions().allow("", fp, CertVerdict::Expired) && !cert_exceptions().allow("example.com", "", CertVerdict::Expired) && cert_exceptions().size() == 1);
+    cert_exceptions().clear();
+    CHECK(cert_exceptions().size() == 0 && tls_decide(CertVerdict::Expired, "example.com", fp) == CertDecision::Refuse);
+    // The store is bounded; the oldest exception goes first.
+    for (int i = 0; i < 300; ++i) cert_exceptions().allow("h" + std::to_string(i) + ".test", fp, CertVerdict::Untrusted);
+    CHECK(cert_exceptions().size() == 256 && !cert_exceptions().allows("h0.test", fp, CertVerdict::Untrusted) && cert_exceptions().allows("h299.test", fp, CertVerdict::Untrusted));
+    cert_exceptions().clear();
+    // Failure records: the latest per host, bounded.
+    TlsFailure f1; f1.host = "A.test"; f1.verdict = "expired"; f1.fingerprint = fp; f1.subject = "A";
+    tls_record_failure(f1);
+    TlsFailure f2 = f1; f2.verdict = "wrong-name"; f2.subject = "B";
+    tls_record_failure(f2);
+    TlsFailure got;
+    CHECK(tls_last_failure("a.TEST", got) && got.verdict == "wrong-name" && got.subject == "B" && got.sequence > 0 && !tls_last_failure("none.test", got));
+    for (int i = 0; i < 100; ++i) { TlsFailure f; f.host = "f" + std::to_string(i) + ".test"; tls_record_failure(f); }
+    CHECK(!tls_last_failure("a.test", got) && tls_last_failure("f99.test", got));
+    CHECK(std::string(cert_verdict_name(CertVerdict::WrongName)) == "wrong-name" && std::string(cert_verdict_name(CertVerdict::Untrusted)) == "untrusted");
+    tls_clear_failures();
+  }
+  // ---- The nettest proxy and dns-leak stages, with a real SOCKS5 proxy on loopback.
+  {
+    // The fixture serves exactly as many connections as it has replies: the proxy stage makes one and the leak stage one.
+    LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", "tunnelled page"}, {"200 OK", "tunnelled page"}});
+    NetworkPolicy via;
+    via.proxy.mode = ProxyConfig::Mode::FixedServers;
+    via.proxy.single.scheme = "socks5"; via.proxy.single.host = "127.0.0.1"; via.proxy.single.port = proxy.port;
+    via.user_agent = "PsychoVault-test";
+    NettestTarget target;
+    target.scheme = "http"; target.host = "example.test"; target.port = 80; target.path = "/"; target.timeout_ms = 5000;
+    NetworkPolicy direct;
+    CHECK(nettest_proxy(direct, target).ok && nettest_proxy(direct, target).detail.find("No proxy") != std::string::npos);
+    CHECK(nettest_dns_leak(direct, target).ok && nettest_dns_leak(direct, target).detail.find("no proxied name") != std::string::npos);
+    const ProbeOutcome carried = nettest_proxy(via, target);
+    CHECK(carried.ok && carried.detail.find("socks5 proxy 127.0.0.1:") != std::string::npos);
+    CHECK(nettest_dns(via, target).ok && nettest_dns(via, target).detail.find("proxy looks the name up") != std::string::npos);
+    // The leak stage: a proxied request for an invented name asks the operating system about nothing...
+    const uint64_t before = system_dns_lookups();
+    const ProbeOutcome leak = nettest_dns_leak(via, target);
+    CHECK(leak.ok && system_dns_lookups() == before && leak.detail.find("0 name lookups") != std::string::npos);
+    // ...and the detector can see a lookup when one is made (otherwise "0" would prove nothing).
+    std::vector<IpAddress> sink;
+    DnsFailure sink_failure;
+    own_stack_resolve("sensitivity-check.invalid", sink, sink_failure);
+    CHECK(system_dns_lookups() > before);
+    // A proxy that bypasses this destination is not carrying it.
+    NetworkPolicy bypass = via;
+    bypass.proxy.bypass = {"example.test"};
+    CHECK(nettest_proxy(bypass, target).detail.find("straight out") != std::string::npos);
+    // A fail-closed configuration with no usable server refuses rather than going direct.
+    NetworkPolicy closed;
+    closed.proxy.mode = ProxyConfig::Mode::FixedServers;
+    closed.proxy.fail_closed = true;
+    CHECK(!nettest_proxy(closed, target).ok && !nettest_tcp(closed, target).ok);
+  }
   // ---- URL resolution: the examples of RFC 3986 section 5.4 (base http://a/b/c/d;p?q) and the trailing slash.
   {
     const Url base = *parse_url("http://a/b/c/d;p?q");
@@ -3657,6 +3733,35 @@ int main() {
       cache.store(request("https://a.test/3"), response(200, {{"Cache-Control", "max-age=600"}}, std::string(1200, 'c')), T + 3, T + 3);
       CHECK(cache.lookup(request("https://a.test/1"), T + 4).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/3"), T + 4).decision == CacheDecision::Fresh &&
             cache.lookup(request("https://a.test/2"), T + 4).decision == CacheDecision::Miss);
+      {  // The disk tier: a body is bytes (every value), older answers and the coldest entries can be dropped, and a damaged entry is skipped.
+        HttpCache disk;
+        std::string binary;
+        for (int i = 0; i < 256; ++i) binary.push_back(char(i));
+        disk.store(request("https://a.test/bin"), response(200, {{"Cache-Control", "max-age=600"}, {"Content-Type", "application/octet-stream"}}, binary), T, T);
+        disk.store(request("https://a.test/old"), response(200, {{"Cache-Control", "max-age=600"}}, "old"), T - 40 * 86400.0, T - 40 * 86400.0);
+        disk.store(request("https://a.test/big"), response(200, {{"Cache-Control", "max-age=600"}}, std::string(5000, 'z')), T + 1, T + 1);
+        const std::string text = disk.to_json().dump();
+        CHECK(Json::parse(text).has_value() && text.find("bodyB64") != std::string::npos);
+        HttpCache back;
+        back.from_json(*Json::parse(text));
+        CHECK(back.entries() == 3 && back.lookup(request("https://a.test/bin"), T + 5).entry.body == binary);
+        HttpCache aged;
+        aged.from_json(disk.to_json(size_t(-1), T + 10, 14 * 86400.0));
+        CHECK(aged.entries() == 2 && aged.lookup(request("https://a.test/old"), T + 5).decision == CacheDecision::Miss);   // older than 14 days
+        disk.lookup(request("https://a.test/bin"), T + 100);                                                           // the binary entry is now the most recently used
+        HttpCache small_copy;
+        small_copy.from_json(disk.to_json(600));
+        CHECK(small_copy.entries() >= 1 && small_copy.entries() < 3 && small_copy.lookup(request("https://a.test/bin"), T + 105).decision == CacheDecision::Fresh);   // the coldest go first
+        Json damaged = Json::make_array();
+        Json bad = Json::make_object();
+        bad.set("key", ""); bad.set("status", 200);
+        damaged.array.push_back(bad);
+        damaged.array.push_back(Json("not an object"));
+        for (const Json &item : disk.to_json().array) damaged.array.push_back(item);
+        HttpCache survivors;
+        survivors.from_json(damaged);
+        CHECK(survivors.entries() == 3);
+      }
       HttpCache copy;
       copy.from_json(cache.to_json());
       CHECK(copy.entries() == cache.entries() && copy.lookup(request("https://a.test/3"), T + 5).entry.body == std::string(1200, 'c'));
@@ -3948,6 +4053,10 @@ int main() {
     CHECK(classify_message("that response was larger than I will hold in memory") == "net.too-large");
     CHECK(classify_message("that page redirected more times than I will follow") == "net.too-many-redirects");
     CHECK(classify_message("the server did not answer in time") == "net.timeout");
+    CHECK(classify_message("network request failed (error 12007)") == "dns.not-found" && classify_message("network request failed (error 12002)") == "net.timeout" &&
+          classify_message("network request failed (error 12029)") == "net.connect" && classify_message("network request failed (error 12037)") == "tls.cert-expired" &&
+          classify_message("network request failed (error 12038)") == "tls.cert-name" && classify_message("network request failed (error 12175)") == "tls.handshake");
+    CHECK(classify_message("the server keeps sending me back to https://x.test/") == "net.redirect-loop" && classify_message("that address redirected to javascript:, which a redirect may not do") == "net.redirect-scheme");
     // Windows certificate-policy results: only success and "no revocation information" are accepted.
     CHECK(certificate_verdict(0) == CertVerdict::Accept && certificate_verdict(0x80092012ul) == CertVerdict::Accept && certificate_verdict(0x80092013ul) == CertVerdict::Accept);
     CHECK(certificate_verdict(0x800B010Ful) == CertVerdict::WrongName && certificate_verdict(0x800B0101ul) == CertVerdict::Expired &&
