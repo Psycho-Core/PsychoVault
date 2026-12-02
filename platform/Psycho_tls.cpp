@@ -3,6 +3,8 @@
 // through the security provider the operating system maintains. A build without a
 // provider refuses the connection rather than sending anything in the clear.
 #include "Psycho_transport.hpp"
+#include "Psycho_tls_policy.hpp"
+#include <mutex>
 #include "Psycho_net_errors.hpp"
 #include <cstring>
 
@@ -30,8 +32,7 @@ struct TlsStream::Impl {
     if (context.dwLower || context.dwUpper)
       DeleteSecurityContext(&context);
     context = {};
-    if (credentials.dwLower || credentials.dwUpper)
-      FreeCredentialsHandle(&credentials);
+    // The credentials handle is shared by every connection (see shared_credentials) and is never freed here.
     credentials = {};
 #endif
     alive = false;
@@ -40,6 +41,8 @@ struct TlsStream::Impl {
   std::string server_name;
   // The subject from the certificate, filled in once the handshake is verified.
   std::string subject;
+  bool overridden = false;  // the person chose to go on past a certificate failure for this connection
+  bool owns_credentials = false;
   Bytes incoming, plain;
 #ifdef _WIN32
   CredHandle credentials{};
@@ -50,6 +53,8 @@ struct TlsStream::Impl {
 
 TlsStream::TlsStream() : impl_(std::make_unique<Impl>()) {}
 TlsStream::~TlsStream() = default;
+
+bool TlsStream::peer_overridden() const { return impl_ && impl_->overridden; }
 
 const std::string &TlsStream::peer_subject() const {
   static const std::string empty;
@@ -72,18 +77,16 @@ std::string status_text(const char *where, long status) {
   return std::string(where) + " (0x" + buffer + ")";
 }
 
-// I check the name and the chain against the roots Windows trusts. A chain I
-// could not build is a refusal, never a warning.
-bool verify_certificate(PCCERT_CONTEXT leaf, const std::string &server_name, std::string &error) {
+// I check the name and the chain against the roots Windows trusts and say what I found: a verdict and the
+// sentence that goes with it. A chain I could not build is a refusal, never a warning. The caller decides what a
+// verdict means (see tls_decide), so this function never accepts something it did not find sound.
+CertVerdict assess_certificate(PCCERT_CONTEXT leaf, const std::string &server_name, std::string &message) {
   if (!leaf) {
-    error = "the far side presented no certificate, so I stopped";
-    return false;
+    message = "the far side presented no certificate, so I stopped";
+    return CertVerdict::Other;
   }
   CERT_CHAIN_PARA params{};
   params.cbSize = sizeof params;
-  // Revocation checking is a flag on the call, not on the parameters, and asking is
-  // the difference between "this certificate is revoked" and "nobody told me either
-  // way". I ask, and I keep the two answers apart below.
   PCCERT_CHAIN_CONTEXT chain = nullptr;
   // Revocation is answered from what Windows already has (CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY), never by
   // fetching a CRL or OCSP answer: an online check would tell a certificate authority about every site I visit
@@ -93,25 +96,25 @@ bool verify_certificate(PCCERT_CONTEXT leaf, const std::string &server_name, std
                                    CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
                                nullptr, &chain) ||
       !chain) {
-    error = "I could not build a certificate chain for this server, so I stopped";
-    return false;
+    message = "I could not build a certificate chain for this server, so I stopped";
+    return CertVerdict::Other;
   }
-  DWORD status = chain->TrustStatus.dwErrorStatus;
+  const DWORD status = chain->TrustStatus.dwErrorStatus;
+  CertVerdict verdict = CertVerdict::Accept;
   if (status & CERT_TRUST_IS_REVOKED) {
-    error = "the certificate this server sent is revoked, so I stopped";
-    CertFreeCertificateChain(chain);
-    return false;
+    message = "the certificate this server sent is revoked, so I stopped";
+    verdict = CertVerdict::Revoked;
+  } else if (status & CERT_TRUST_IS_NOT_TIME_VALID) {
+    message = "the certificate this server sent has expired or is not valid yet, so I stopped";
+    verdict = CertVerdict::Expired;
+  } else if ((status & CERT_TRUST_IS_UNTRUSTED_ROOT) || (status & CERT_TRUST_IS_PARTIAL_CHAIN) ||
+             (status & CERT_TRUST_IS_NOT_SIGNATURE_VALID)) {
+    message = "the certificate this server sent does not chain to a root I trust, so I stopped";
+    verdict = CertVerdict::Untrusted;
   }
-  if (status & CERT_TRUST_IS_NOT_TIME_VALID) {
-    error = "the certificate this server sent has expired or is not valid yet, so I stopped";
+  if (verdict != CertVerdict::Accept) {
     CertFreeCertificateChain(chain);
-    return false;
-  }
-  if ((status & CERT_TRUST_IS_UNTRUSTED_ROOT) || (status & CERT_TRUST_IS_PARTIAL_CHAIN) ||
-      (status & CERT_TRUST_IS_NOT_SIGNATURE_VALID)) {
-    error = "the certificate this server sent does not chain to a root I trust, so I stopped";
-    CertFreeCertificateChain(chain);
-    return false;
+    return verdict;
   }
   auto wide_name = widen(server_name);
   SSL_EXTRA_CERT_CHAIN_POLICY_PARA extra{};
@@ -125,33 +128,74 @@ bool verify_certificate(PCCERT_CONTEXT leaf, const std::string &server_name, std
   const BOOL ran = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &policy, &policy_status);
   CertFreeCertificateChain(chain);
   if (!ran) {
-    error = status_text("Windows could not check this certificate", long(GetLastError()));
-    return false;
+    message = status_text("Windows could not check this certificate", long(GetLastError()));
+    return CertVerdict::Other;
   }
   // Each Windows answer has its own meaning. "No revocation information available" is not a verdict on the
   // certificate (browsers soft-fail it too, and I deliberately do no live lookups), so it passes; everything else
   // that is not success is named for what it is rather than blamed on the name.
-  switch (certificate_verdict(static_cast<unsigned long>(policy_status.dwError))) {
-    case CertVerdict::Accept:
-      return true;
-    case CertVerdict::WrongName:
-      error = "the certificate this server sent is not for " + server_name + ", so I stopped";
-      return false;
-    case CertVerdict::Expired:
-      error = "the certificate this server sent has expired or is not valid yet, so I stopped";
-      return false;
-    case CertVerdict::Revoked:
-      error = "the certificate this server sent is revoked, so I stopped";
-      return false;
-    case CertVerdict::Untrusted:
-      error = "the certificate this server sent does not chain to a root I trust, so I stopped";
-      return false;
+  verdict = certificate_verdict(static_cast<unsigned long>(policy_status.dwError));
+  switch (verdict) {
+    case CertVerdict::Accept: break;
+    case CertVerdict::WrongName: message = "the certificate this server sent is not for " + server_name + ", so I stopped"; break;
+    case CertVerdict::Expired: message = "the certificate this server sent has expired or is not valid yet, so I stopped"; break;
+    case CertVerdict::Revoked: message = "the certificate this server sent is revoked, so I stopped"; break;
+    case CertVerdict::Untrusted: message = "the certificate this server sent does not chain to a root I trust, so I stopped"; break;
     case CertVerdict::Other:
+      message = status_text("the certificate this server sent failed Windows's web-server check, so I stopped", long(policy_status.dwError));
       break;
   }
-  error = status_text("the certificate this server sent failed Windows's web-server check, so I stopped",
-                      long(policy_status.dwError));
-  return false;
+  return verdict;
+}
+
+std::string hex_of_bytes(const uint8_t *data, size_t size) {
+  static const char digits[] = "0123456789abcdef";
+  std::string out;
+  for (size_t i = 0; i < size; ++i) { out.push_back(digits[data[i] >> 4]); out.push_back(digits[data[i] & 15]); }
+  return out;
+}
+
+std::string iso_date(const FILETIME &ft) {
+  SYSTEMTIME st{};
+  if (!FileTimeToSystemTime(&ft, &st)) return {};
+  char text[32];
+  std::snprintf(text, sizeof text, "%04u-%02u-%02u", unsigned(st.wYear), unsigned(st.wMonth), unsigned(st.wDay));
+  return text;
+}
+
+std::string name_of(PCCERT_CONTEXT cert, DWORD flags) {
+  char text[256] = {0};
+  return CertGetNameStringA(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, flags, nullptr, text, sizeof text) > 1 ? std::string(text) : std::string();
+}
+
+// One credentials handle for every connection: Schannel keeps its session cache with it, so a second connection to
+// the same server can resume the first one's session instead of repeating the full handshake.
+bool shared_credentials(CredHandle &out, std::string &error) {
+  static std::mutex mutex;
+  static CredHandle handle{};
+  static bool ready = false;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (!ready) {
+    SCHANNEL_CRED credential{};
+    credential.dwVersion = SCHANNEL_CRED_VERSION;
+    // A floor of TLS 1.2: SSL 3.0, TLS 1.0 and 1.1 are never offered, whatever the system's own default allows.
+#ifdef SP_PROT_TLS1_3_CLIENT
+    credential.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT;
+#else
+    credential.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+#endif
+    credential.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
+    credential.dwMinimumCipherStrength = 128;
+    TimeStamp expiry{};
+    if (AcquireCredentialsHandleW(nullptr, const_cast<wchar_t *>(UNISP_NAME_W), SECPKG_CRED_OUTBOUND, nullptr,
+                                  &credential, nullptr, nullptr, &handle, &expiry) != SEC_E_OK) {
+      error = status_text("I could not set up TLS", long(GetLastError()));
+      return false;
+    }
+    ready = true;
+  }
+  out = handle;
+  return true;
 }
 } // namespace
 
@@ -161,19 +205,9 @@ std::unique_ptr<TlsStream> TlsStream::open(Stream &underneath, const std::string
   auto &impl = *stream->impl_;
   impl.server_name = server_name;
   stream->under_ = &underneath;
-  SCHANNEL_CRED credential{};
-  credential.dwVersion = SCHANNEL_CRED_VERSION;
-  credential.grbitEnabledProtocols = 0; // the provider picks TLS 1.2 and above
-  credential.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
-  credential.dwMinimumCipherStrength = 128;
   TimeStamp expiry{};
-  // The provider name is the one Schannel registers for user-mode TLS.
-  if (AcquireCredentialsHandleW(nullptr, const_cast<wchar_t *>(UNISP_NAME_W), SECPKG_CRED_OUTBOUND,
-                                nullptr, &credential, nullptr, nullptr, &impl.credentials,
-                                &expiry) != SEC_E_OK) {
-    error = status_text("I could not set up TLS", long(GetLastError()));
-    return nullptr;
-  }
+  if (!shared_credentials(impl.credentials, error)) return nullptr;
+  impl.owns_credentials = false;
   auto wide_name = widen(server_name);
   DWORD request_flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
                         ISC_REQ_EXTENDED_ERROR | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM |
@@ -255,15 +289,35 @@ std::unique_ptr<TlsStream> TlsStream::open(Stream &underneath, const std::string
     error = "TLS is up but the server sent no certificate I can check";
     return nullptr;
   }
-  bool verified = verify_certificate(leaf, server_name, error);
+  std::string message;
+  const CertVerdict verdict = assess_certificate(leaf, server_name, message);
   // The subject the certificate actually carries, which is what peer_subject means.
   char subject[512] = {0};
   if (CertGetNameStringA(leaf, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, subject,
                          sizeof subject) > 1)
     impl.subject = subject;
+  if (verdict != CertVerdict::Accept) {
+    TlsFailure failure;
+    failure.host = server_name;
+    failure.verdict = cert_verdict_name(verdict);
+    failure.message = message;
+    failure.subject = name_of(leaf, 0);
+    failure.issuer = name_of(leaf, CERT_NAME_ISSUER_FLAG);
+    failure.not_before = iso_date(leaf->pCertInfo->NotBefore);
+    failure.not_after = iso_date(leaf->pCertInfo->NotAfter);
+    const Bytes digest = sha256(Bytes(leaf->pbCertEncoded, leaf->pbCertEncoded + leaf->cbCertEncoded));
+    failure.fingerprint = hex_of_bytes(digest.data(), digest.size());
+    tls_record_failure(failure);
+    // Only a certificate a person has explicitly allowed for this host and this kind of failure goes on.
+    if (tls_decide(verdict, server_name, failure.fingerprint) == CertDecision::AcceptOverridden) {
+      impl.overridden = true;
+    } else {
+      CertFreeCertificateContext(leaf);
+      error = message;
+      return nullptr;
+    }
+  }
   CertFreeCertificateContext(leaf);
-  if (!verified)
-    return nullptr;
   impl.alive = true;
   return stream;
 }

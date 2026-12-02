@@ -5,6 +5,7 @@
 #include "../engine/Psycho_encoding.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
 #include "../platform/Psycho_redirect.hpp"
+#include "../platform/Psycho_tls_policy.hpp"
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -37,6 +38,19 @@ std::string header(const HttpResponse &response, const char *name) {
 } // namespace
 
 namespace {
+// What the TLS layer recorded about a refused certificate, so a person (or a test) can see which one it was.
+void add_tls_failure(Json &out, const std::string &host) {
+  TlsFailure failure;
+  if (!tls_last_failure(host, failure)) return;
+  Json info = Json::make_object();
+  info.set("verdict", failure.verdict);
+  info.set("fingerprint", failure.fingerprint);
+  info.set("subject", failure.subject);
+  info.set("issuer", failure.issuer);
+  info.set("notBefore", failure.not_before);
+  info.set("notAfter", failure.not_after);
+  out.set("tlsFailure", std::move(info));
+}
 // A watchdog: if one URL takes far longer than its own time limit, say which one and where it was, then stop.
 // A fetch that cannot be bounded is a defect worth a line of output, not fifteen silent minutes.
 std::atomic<uint64_t> g_started{0};
@@ -82,6 +96,15 @@ int main(int argc, char **argv) {
     else if (arg == "--strip-referrer") strip_referrer = true;
     else if (arg == "--cookies") cookies = true;
     else if (arg == "--reload") reload = true;
+    // --allow-cert HOST:FINGERPRINT:VERDICT (verdict: untrusted, expired or wrong-name) is what a person's "proceed anyway" does.
+    else if (arg == "--allow-cert" && i + 1 < argc) {
+      const std::string spec = argv[++i];
+      const size_t a = spec.find(':'), b = spec.rfind(':');
+      if (a == std::string::npos || b == a) { std::cerr << "--allow-cert wants HOST:FINGERPRINT:VERDICT\n"; return 2; }
+      const std::string verdict = spec.substr(b + 1);
+      cert_exceptions().allow(spec.substr(0, a), spec.substr(a + 1, b - a - 1),
+                              verdict == "expired" ? CertVerdict::Expired : verdict == "wrong-name" ? CertVerdict::WrongName : CertVerdict::Untrusted);
+    }
     else if (arg == "--doh-mode" && i + 1 < argc) doh_mode = argv[++i];
     else if (arg == "--doh-template" && i + 1 < argc) doh_template = argv[++i];
     else if (arg == "--no-cache") own_cache_enable(false);
@@ -141,7 +164,7 @@ int main(int argc, char **argv) {
         out.set("cacheHits", double(cache.hits));
         out.set("cacheRevalidated", double(cache.revalidated));
         out.set("cacheStored", double(cache.stored));
-        if (!got.ok) { out.set("error", got.error); ++failures; }
+        if (!got.ok) { out.set("error", got.error); add_tls_failure(out, parsed->host); ++failures; }
         if (body_bytes > 0) out.set("bodyPrefix", got.text.substr(0, size_t(body_bytes)));
         std::cout << out.dump() << "\n";
         continue;
@@ -170,6 +193,7 @@ int main(int argc, char **argv) {
         out.set("ok", false);
         out.set("errorCode", result.error_code.empty() ? result.last.error_code : result.error_code);
         out.set("error", result.error.empty() ? result.last.error : result.error);
+        add_tls_failure(out, request.host);
         ++failures;
       } else {
         const HttpResponse &response = result.last.response;

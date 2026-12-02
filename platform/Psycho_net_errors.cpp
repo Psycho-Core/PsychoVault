@@ -103,6 +103,15 @@ std::string classify_message(const std::string &message) {
   const std::string m = lowered(message);
   if (m.empty()) return {};
   if (has(m, "fail-closed")) return "proxy.failclosed";
+  // The error numbers WinHTTP reports for the direct path ("network request failed (error 12007)").
+  if (has(m, "(error 12007)") || has(m, "(error 12008)")) return "dns.not-found";
+  if (has(m, "(error 12002)") || has(m, "(error 12005)")) return "net.timeout";
+  if (has(m, "(error 12029)") || has(m, "(error 12030)") || has(m, "(error 12031)") || has(m, "(error 12163)")) return "net.connect";
+  if (has(m, "(error 12037)")) return "tls.cert-expired";
+  if (has(m, "(error 12038)")) return "tls.cert-name";
+  if (has(m, "(error 12044)") || has(m, "(error 12045)") || has(m, "(error 12169)") || has(m, "(error 12175)") || has(m, "(error 12157)")) return "tls.handshake";
+  if (has(m, "keeps sending me back")) return "net.redirect-loop";
+  if (has(m, "which a redirect may not do") || has(m, "blocked redirect")) return "net.redirect-scheme";
   if (has(m, "my proxy") && (has(m, "look up") || has(m, "reach"))) return "proxy.connect";
   if (has(m, "could not look up") || has(m, "could not resolve")) return "dns.not-found";
   if (has(m, "could not reach") || has(m, "did not accept a connection") || has(m, "could not connect")) return "net.connect";

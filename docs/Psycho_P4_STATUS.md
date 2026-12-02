@@ -214,3 +214,32 @@ twice per name, which used the whole 6-second request limit before it could fall
 an unreachable server once and then leaving it alone for 30 seconds (unit-tested with a fake clock; secure mode
 fails at once in that window and never falls back to plain DNS). The 28-test loopback suite then passed on Windows
 (in 15.7 s there, because the dead-server cases wait out real timeouts; 5 s on Linux).
+
+## S110 and the TLS policy (commit following 842ab23)
+
+**What a person sees on a failed load.** The native failure card now shows the S111 title and the plain-language
+reason with its stage ("Can't find that site ... (Stage: name lookup.)"), wrapped; the WinHTTP error numbers
+(12007, 12002, 12029, 12037, 12038, 12175 ...) and the redirect messages classify onto the same codes.
+
+**Certificate failures.** The TLS layer now returns a *verdict* (wrong name, expired, untrusted, revoked, other)
+and records what it saw (subject, issuer, validity dates, SHA-256 fingerprint). The shell shows a dialog "Your
+connection is not private" with that detail and plain risk copy, and two buttons: "Back to safety" and "Proceed
+to HOST (unsafe)". Proceeding adds an **exception for this host, this one certificate (by fingerprint) and this
+kind of failure, held in memory until the browser quits**, then reloads. Never offered, and refused again if asked
+for: a revoked certificate, an unclassified failure, and **any host that has sent Strict-Transport-Security**
+(RFC 6797). A different certificate, a different host or a different kind of failure meets the refusal again.
+
+**TLS policy.** A floor of TLS 1.2 is now explicit (SSL 3.0, TLS 1.0 and 1.1 are never offered, whatever the system
+default allows). One credentials handle is shared by all connections, which is what lets Schannel resume a session
+instead of repeating the whole handshake.
+
+Evidence: 21 Linux checks of the exception and decision rules (default refusal; case-insensitive host and
+fingerprint; another host, certificate or verdict refused; revoked/other/accept never storable; 256-entry bound
+with the oldest evicted; the failure record per host bounded to 64) and of the new classifications; three Windows
+tests that start a **local HTTPS server with a self-signed certificate** and run `pv-net` against it (refused with
+`tls.cert-untrusted` and the real fingerprint, subject and dates; let through by an exception for exactly that
+certificate; still refused for another fingerprint, another verdict or another host). **Not tested:** the dialog
+itself and the reload after "Proceed" (shell code, compile-checked only); that Schannel actually resumes sessions
+(no measurement was made); the TLS 1.2 floor against a real TLS 1.0-only server (a badssl.com check is in the
+live step but unobserved until the run). The address bar shows no "not secure" mark for an overridden page yet;
+the status line says so once.

@@ -66,7 +66,7 @@ jobs:
           # Real servers, real DNS, real TLS through Schannel, real redirects and compression. The internet is
           # not under my control, so a failure here is a report to read, not a reason to stop the build; the
           # output is one JSON object per fetch.
-          .\build\pv-net.exe --timeout-ms 20000 --twice --body-bytes 80 http://example.com/ https://example.com/ https://www.iana.org/ https://en.wikipedia.org/ https://www.wikipedia.org/ https://httpbin.org/gzip https://httpbin.org/redirect/3 https://expired.badssl.com/ https://wrong.host.badssl.com/ https://self-signed.badssl.com/ 2>&1 | Tee-Object build/net-live.txt
+          .\build\pv-net.exe --timeout-ms 20000 --twice --body-bytes 80 http://example.com/ https://example.com/ https://www.iana.org/ https://en.wikipedia.org/ https://www.wikipedia.org/ https://httpbin.org/gzip https://httpbin.org/redirect/3 https://expired.badssl.com/ https://wrong.host.badssl.com/ https://self-signed.badssl.com/ https://tls-v1-0.badssl.com:1010/ https://tls-v1-1.badssl.com:1011/ https://tls-v1-2.badssl.com:1012/ 2>&1 | Tee-Object build/net-live.txt
           Write-Host "pv-net exit code: $LASTEXITCODE"
       - name: Run my network stack against a wide set of popular sites (S113, report only)
         shell: pwsh

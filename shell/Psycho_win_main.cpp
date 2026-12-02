@@ -18,6 +18,8 @@
 #include "../runtime/vault/Psycho_vault_service.hpp"
 #include "../runtime/apphost/Psycho_apphost.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
+#include "../platform/Psycho_net_errors.hpp"
+#include "../platform/Psycho_tls_policy.hpp"
 #include "../runtime/diagnostics/Psycho_diagnostics_page.hpp"
 #include "../runtime/content/Psycho_content.hpp"
 #include "../runtime/crash/Psycho_crash.hpp"
@@ -120,6 +122,8 @@ static std::unique_ptr<rt::WebContents> make_tab_contents(int tab_id) {
 }
 struct Tab {
   int id;
+  // What a failed load means to a person (see platform/Psycho_net_errors.hpp), filled when the load fails.
+  std::string error_title, error_detail, error_code;
   std::string url, title = "New Tab";
   std::unique_ptr<rt::WebContents> web;
   rt::WebContents &nav() {
@@ -2393,6 +2397,42 @@ struct Browser {
     rt::Error error;
     tab.web->commit(title, "", error);
   }
+  // A page failed to load: say what happened in plain words, and for a certificate problem offer the one deliberate
+  // way past it (never for a site that asked for https only, and never for a revoked certificate).
+  void note_load_failure(Tab &tab) {
+    std::string host;
+    if (auto parsed = parse_url(tab.url)) host = parsed->host;
+    const NetErrorInfo info = describe_net_error("", tab.error, host);
+    tab.error_title = info.title;
+    tab.error_detail = info.detail;
+    tab.error_code = info.code;
+    if (info.code.rfind("tls.cert-", 0) != 0 || host.empty() || &tab != &current()) return;
+    TlsFailure failure;
+    if (!tls_last_failure(host, failure)) return;  // the system's own stack served this load: it has no override to offer
+    const bool hard = https && https->requires_https(host);
+    const bool may = !hard && failure.verdict != "revoked" && failure.verdict != "other";
+    std::string message = "PsychoVault could not verify that " + host + " is who it says it is.\n\n" + info.detail + "\n\n";
+    if (!failure.subject.empty()) message += "Certificate issued to: " + failure.subject + "\n";
+    if (!failure.issuer.empty()) message += "Issued by: " + failure.issuer + "\n";
+    if (!failure.not_after.empty()) message += "Valid from " + failure.not_before + " to " + failure.not_after + "\n";
+    if (!failure.fingerprint.empty()) message += "Fingerprint (SHA-256): " + failure.fingerprint.substr(0, 32) + "...\n";
+    if (hard) message += "\nThis site asked to be reached only over a secure connection, so this cannot be bypassed.";
+    else if (!may) message += "\nThis certificate cannot be trusted and there is no way to go on.";
+    else message += "\nIf you go on, anyone on the network could read or change what you send and receive. Only do this if you know why the certificate is wrong. The choice lasts until you quit and covers only this certificate.";
+    const std::string fingerprint = failure.fingerprint, verdict_text = failure.verdict;
+    const int tab_id = tab.id;
+    std::vector<std::string> buttons{"Back to safety"};
+    if (may) buttons.push_back("Proceed to " + host + " (unsafe)");
+    show_frame_dialog("confirm", "Your connection is not private", message, std::move(buttons),
+                      [this, host, fingerprint, verdict_text, tab_id](int button, const std::string &) {
+                        if (button != 1) return;
+                        const CertVerdict verdict = verdict_text == "expired" ? CertVerdict::Expired : verdict_text == "wrong-name" ? CertVerdict::WrongName : CertVerdict::Untrusted;
+                        if (!cert_exceptions().allow(host, fingerprint, verdict)) return;
+                        status = "Going on to " + host + " past a certificate failure (this certificate only, until you quit)";
+                        for (size_t i = 0; i < tabs.size(); ++i)
+                          if (tabs[i].id == tab_id) { navigate_in(int(i), tabs[i].url, false); break; }
+                      });
+  }
   void nav_fail(Tab &tab, const std::string &message) {
     if (!tab.web || !tab.web->pending()) return;
     rt::Error error;
@@ -2456,17 +2496,34 @@ struct Browser {
       } else {
         const bool failed = !tab.error.empty();
         const double card_width = std::min(760.0, std::max(320.0, double(width) - 64));
-        const double card_height = 176;
+        const double card_height = 176;  // title, up to four lines of reason, and the retry hint
         Rect card{(width - card_width) / 2, (height - card_height) / 2,
                   card_width, card_height};
         c.fill(card, PANEL);
         c.stroke(card, BORDER);
         c.text(card.x + 28, card.y + 26,
-               failed ? "This page didn't load" : "Starting PsychoVault...",
+               failed ? (tab.error_title.empty() ? std::string("This page didn't load") : tab.error_title) : std::string("Starting PsychoVault..."),
                22, failed ? 0xfff87171 : TEXT, true);
         if (failed) {
-          c.text(card.x + 28, card.y + 66, tab.error, 13, MUTED);
-          c.text(card.x + 28, card.y + 112,
+          // The plain-language reason (with its stage), wrapped to the card; the raw text stays in the status bar.
+          const std::string &reason = tab.error_detail.empty() ? tab.error : tab.error_detail;
+          const size_t per_line = std::max<size_t>(30, size_t(card_width / 7.2));
+          double line_y = card.y + 66;
+          size_t at = 0;
+          int lines = 0;
+          while (at < reason.size() && lines < 4) {
+            size_t take = std::min(per_line, reason.size() - at);
+            if (at + take < reason.size()) {
+              const size_t space = reason.rfind(' ', at + take);
+              if (space != std::string::npos && space > at) take = space - at;
+            }
+            c.text(card.x + 28, line_y, reason.substr(at, take), 13, MUTED);
+            at += take;
+            while (at < reason.size() && reason[at] == ' ') ++at;
+            line_y += 18;
+            ++lines;
+          }
+          c.text(card.x + 28, card.y + 140,
                  "Press Ctrl+R to retry, or Ctrl+T to open a new tab.",
                  13, TEXT);
         } else {
@@ -5959,6 +6016,7 @@ static LRESULT wndproc_inner(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       const bool old_loading = tab->loading, old_recorded = tab->recorded;
       if (!up->error.empty()) {
         tab->error = up->error;
+        b->note_load_failure(*tab);
         b->nav_fail(*tab, up->error);
         tab->loading = false;
         if (tab == &b->current())

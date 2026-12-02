@@ -14,6 +14,7 @@
 #include "../platform/Psycho_http_client.hpp"
 #include "../platform/Psycho_redirect.hpp"
 #include "../platform/Psycho_net_errors.hpp"
+#include "../platform/Psycho_tls_policy.hpp"
 #include "../engine/Psycho_headers.hpp"
 #include "../platform/Psycho_cache.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
@@ -3329,6 +3330,45 @@ int main() {
     bad_template.template_url = "http://dns.example/dns-query";
     CHECK(!make_doh_lookup(bad_template, get, plain)("www.example.com", found, failure) && failure.message.find("https") != std::string::npos);
   }
+  // ---- P4/S110: what the TLS layer may do with a certificate it will not trust.
+  {
+    cert_exceptions().clear();
+    tls_clear_failures();
+    const std::string fp = "aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44";
+    CHECK(tls_decide(CertVerdict::Accept, "example.com", "") == CertDecision::Accept);
+    for (CertVerdict v : {CertVerdict::WrongName, CertVerdict::Expired, CertVerdict::Untrusted, CertVerdict::Revoked, CertVerdict::Other})
+      CHECK(tls_decide(v, "example.com", fp) == CertDecision::Refuse);                  // nothing is overridden by default
+    // An exception is for one host, one certificate and one kind of failure.
+    CHECK(cert_exceptions().allow("Example.COM", fp, CertVerdict::Expired));
+    CHECK(tls_decide(CertVerdict::Expired, "example.com", fp) == CertDecision::AcceptOverridden);
+    CHECK(tls_decide(CertVerdict::Expired, "EXAMPLE.com", "AA11BB22CC33DD44EE55FF66AA11BB22CC33DD44EE55FF66AA11BB22CC33DD44") == CertDecision::AcceptOverridden);   // case does not matter
+    CHECK(tls_decide(CertVerdict::Expired, "other.com", fp) == CertDecision::Refuse);                               // another host
+    CHECK(tls_decide(CertVerdict::Expired, "example.com", "00" + fp.substr(2)) == CertDecision::Refuse);            // another certificate
+    CHECK(tls_decide(CertVerdict::Untrusted, "example.com", fp) == CertDecision::Refuse);                           // another kind of failure
+    CHECK(tls_decide(CertVerdict::WrongName, "example.com", fp) == CertDecision::Refuse);
+    // Never overridable, whatever is asked.
+    CHECK(!cert_exceptions().allow("example.com", fp, CertVerdict::Revoked) && !cert_exceptions().allow("example.com", fp, CertVerdict::Other) &&
+          !cert_exceptions().allow("example.com", fp, CertVerdict::Accept));
+    CHECK(tls_decide(CertVerdict::Revoked, "example.com", fp) == CertDecision::Refuse);
+    CHECK(!cert_exceptions().allow("", fp, CertVerdict::Expired) && !cert_exceptions().allow("example.com", "", CertVerdict::Expired) && cert_exceptions().size() == 1);
+    cert_exceptions().clear();
+    CHECK(cert_exceptions().size() == 0 && tls_decide(CertVerdict::Expired, "example.com", fp) == CertDecision::Refuse);
+    // The store is bounded; the oldest exception goes first.
+    for (int i = 0; i < 300; ++i) cert_exceptions().allow("h" + std::to_string(i) + ".test", fp, CertVerdict::Untrusted);
+    CHECK(cert_exceptions().size() == 256 && !cert_exceptions().allows("h0.test", fp, CertVerdict::Untrusted) && cert_exceptions().allows("h299.test", fp, CertVerdict::Untrusted));
+    cert_exceptions().clear();
+    // Failure records: the latest per host, bounded.
+    TlsFailure f1; f1.host = "A.test"; f1.verdict = "expired"; f1.fingerprint = fp; f1.subject = "A";
+    tls_record_failure(f1);
+    TlsFailure f2 = f1; f2.verdict = "wrong-name"; f2.subject = "B";
+    tls_record_failure(f2);
+    TlsFailure got;
+    CHECK(tls_last_failure("a.TEST", got) && got.verdict == "wrong-name" && got.subject == "B" && got.sequence > 0 && !tls_last_failure("none.test", got));
+    for (int i = 0; i < 100; ++i) { TlsFailure f; f.host = "f" + std::to_string(i) + ".test"; tls_record_failure(f); }
+    CHECK(!tls_last_failure("a.test", got) && tls_last_failure("f99.test", got));
+    CHECK(std::string(cert_verdict_name(CertVerdict::WrongName)) == "wrong-name" && std::string(cert_verdict_name(CertVerdict::Untrusted)) == "untrusted");
+    tls_clear_failures();
+  }
   // ---- URL resolution: the examples of RFC 3986 section 5.4 (base http://a/b/c/d;p?q) and the trailing slash.
   {
     const Url base = *parse_url("http://a/b/c/d;p?q");
@@ -3948,6 +3988,10 @@ int main() {
     CHECK(classify_message("that response was larger than I will hold in memory") == "net.too-large");
     CHECK(classify_message("that page redirected more times than I will follow") == "net.too-many-redirects");
     CHECK(classify_message("the server did not answer in time") == "net.timeout");
+    CHECK(classify_message("network request failed (error 12007)") == "dns.not-found" && classify_message("network request failed (error 12002)") == "net.timeout" &&
+          classify_message("network request failed (error 12029)") == "net.connect" && classify_message("network request failed (error 12037)") == "tls.cert-expired" &&
+          classify_message("network request failed (error 12038)") == "tls.cert-name" && classify_message("network request failed (error 12175)") == "tls.handshake");
+    CHECK(classify_message("the server keeps sending me back to https://x.test/") == "net.redirect-loop" && classify_message("that address redirected to javascript:, which a redirect may not do") == "net.redirect-scheme");
     // Windows certificate-policy results: only success and "no revocation information" are accepted.
     CHECK(certificate_verdict(0) == CertVerdict::Accept && certificate_verdict(0x80092012ul) == CertVerdict::Accept && certificate_verdict(0x80092013ul) == CertVerdict::Accept);
     CHECK(certificate_verdict(0x800B010Ful) == CertVerdict::WrongName && certificate_verdict(0x800B0101ul) == CertVerdict::Expired &&

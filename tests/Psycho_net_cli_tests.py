@@ -389,5 +389,68 @@ class NetCli(unittest.TestCase):
         self.assertEqual((done.returncode, out["errorCode"]), (1, "net.invalid-request"))
 
 
+def find_openssl():
+    for candidate in (os.environ.get("OPENSSL"), "openssl", r"C:\Program Files\Git\usr\bin\openssl.exe", r"C:\Program Files\Git\mingw64\bin\openssl.exe"):
+        if not candidate:
+            continue
+        try:
+            subprocess.run([candidate, "version"], capture_output=True, check=True, timeout=20)
+            return candidate
+        except Exception:
+            continue
+    return None
+
+
+@unittest.skipUnless(sys.platform == "win32" and find_openssl(), "needs Schannel (Windows) and an openssl to make a certificate")
+class CertificateOverride(unittest.TestCase):
+    """A local HTTPS server with a self-signed certificate: refused by default, reachable only by an explicit,
+    certificate-specific exception."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ssl, tempfile
+        cls.dir = tempfile.mkdtemp()
+        openssl = find_openssl()
+        key, crt = os.path.join(cls.dir, "k.pem"), os.path.join(cls.dir, "c.pem")
+        subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt, "-days", "2",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], capture_output=True, check=True, timeout=60)
+        out = subprocess.run([openssl, "x509", "-in", crt, "-noout", "-fingerprint", "-sha256"], capture_output=True, text=True, check=True, timeout=30).stdout
+        cls.fingerprint = out.split("=", 1)[1].strip().replace(":", "").lower()
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(crt, key)
+        cls.server.socket = context.wrap_socket(cls.server.socket, server_side=True)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def fetch(self, *extra):
+        done = subprocess.run([str(NET), "--timeout-ms", "8000", *extra, f"https://localhost:{self.port}/plain"], capture_output=True, text=True, timeout=60)
+        return json.loads(done.stdout.splitlines()[0]), done.returncode
+
+    def test_a_self_signed_certificate_is_refused_and_described(self):
+        out, code = self.fetch()
+        self.assertEqual((code, out["ok"], out["errorCode"]), (1, False, "tls.cert-untrusted"), out)
+        info = out["tlsFailure"]
+        self.assertEqual((info["verdict"], info["fingerprint"], info["subject"]), ("untrusted", self.fingerprint, "localhost"))
+        self.assertTrue(info["notAfter"] > info["notBefore"])
+
+    def test_an_exception_for_this_certificate_lets_it_through(self):
+        out, code = self.fetch("--allow-cert", f"localhost:{self.fingerprint}:untrusted")
+        self.assertEqual((code, out["ok"], out["status"], out["bodyBytes"]), (0, True, 200, len(BODY)), out)
+
+    def test_an_exception_for_another_certificate_or_kind_of_failure_does_not(self):
+        wrong_cert = "00" * 32
+        out, code = self.fetch("--allow-cert", f"localhost:{wrong_cert}:untrusted")
+        self.assertEqual((code, out["ok"], out["errorCode"]), (1, False, "tls.cert-untrusted"))
+        out, code = self.fetch("--allow-cert", f"localhost:{self.fingerprint}:expired")
+        self.assertEqual((code, out["ok"], out["errorCode"]), (1, False, "tls.cert-untrusted"))
+        out, code = self.fetch("--allow-cert", f"otherhost:{self.fingerprint}:untrusted")
+        self.assertEqual((code, out["ok"]), (1, False))
+
+
 if __name__ == "__main__":
     unittest.main()

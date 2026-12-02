@@ -128,6 +128,8 @@ public:
   }
   // The certificate the far side presented, as I checked it.
   const std::string &peer_subject() const;
+  // True when the person chose to go on past a certificate failure for this connection (see Psycho_tls_policy.hpp).
+  bool peer_overridden() const;
 
 private:
   TlsStream();
