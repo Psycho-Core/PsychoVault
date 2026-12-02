@@ -34,6 +34,24 @@ bool proxied(const NetworkPolicy &policy, const NettestTarget &target, ProxyServ
   return !server.empty();
 }
 
+// Connects the way a page load does: each address in the order the resolver gave, a few seconds for every one but the
+// last. `used` is the address that answered, `tried` how many were attempted, `error` the last refusal.
+bool connect_in_order(const std::vector<IpAddress> &addresses, int port, int timeout_ms, Socket &socket, std::string &used,
+                      size_t &tried, std::string &error) {
+  tried = 0;
+  for (size_t i = 0; i < addresses.size(); ++i) {
+    ++tried;
+    const int attempt_ms = i + 1 < addresses.size() ? (std::min)(timeout_ms, 4000) : timeout_ms;
+    Socket candidate;
+    if (candidate.connect_to(addresses[i].text, port, attempt_ms, error, "that server")) {
+      socket = std::move(candidate);
+      used = addresses[i].text;
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 ProbeOutcome nettest_dns(const NetworkPolicy &policy, const NettestTarget &target) {
@@ -73,21 +91,30 @@ ProbeOutcome nettest_tcp(const NetworkPolicy &policy, const NettestTarget &targe
     host = server.host;
     port = server.port;
     what = "your proxy " + server.authority();
-  } else {
-    std::vector<IpAddress> addresses;
-    DnsFailure failure;
-    if (!own_stack_resolve(target.host, addresses, failure)) { out.detail = "could not resolve " + target.host + " to connect: " + failure.message; return out; }
-    host = addresses.front().text;
+    const uint64_t started = tick();
+    Socket socket;
+    std::string error;
+    if (!socket.connect_to(host, port, (std::min)(target.timeout_ms, 8000), error, "your proxy")) {
+      out.detail = "no TCP connection to " + what + " after " + ms(started) + ": " + error;
+      return out;
+    }
+    out.ok = true;
+    out.detail = "TCP connected to " + what + " in " + ms(started);
+    return out;
   }
+  std::vector<IpAddress> addresses;
+  DnsFailure failure;
+  if (!own_stack_resolve(target.host, addresses, failure)) { out.detail = "could not resolve " + target.host + " to connect: " + failure.message; return out; }
   const uint64_t started = tick();
   Socket socket;
-  std::string error;
-  if (!socket.connect_to(host, port, (std::min)(target.timeout_ms, 8000), error, "that server")) {
-    out.detail = "no TCP connection to " + what + " after " + ms(started) + ": " + error;
+  std::string error, used;
+  size_t tried = 0;
+  if (!connect_in_order(addresses, port, (std::min)(target.timeout_ms, 8000), socket, used, tried, error)) {
+    out.detail = "no TCP connection to " + what + " after " + ms(started) + " (" + std::to_string(tried) + " address(es) tried): " + error;
     return out;
   }
   out.ok = true;
-  out.detail = "TCP connected to " + what + (host != target.host && !proxied(policy, target, server, reason) ? " (" + host + ")" : "") + " in " + ms(started);
+  out.detail = "TCP connected to " + what + " at " + used + (tried > 1 ? " (after " + std::to_string(tried - 1) + " other address(es) did not answer)" : "") + " in " + ms(started);
   return out;
 }
 
@@ -106,8 +133,9 @@ ProbeOutcome nettest_tls(const NetworkPolicy &policy, const NettestTarget &targe
   if (!own_stack_resolve(target.host, addresses, failure)) { out.detail = "could not resolve " + target.host + " to start TLS: " + failure.message; return out; }
   const uint64_t started = tick();
   Socket socket;
-  std::string error;
-  if (!socket.connect_to(addresses.front().text, target.port, (std::min)(target.timeout_ms, 8000), error, "that server")) {
+  std::string error, used;
+  size_t tried = 0;
+  if (!connect_in_order(addresses, target.port, (std::min)(target.timeout_ms, 8000), socket, used, tried, error)) {
     out.detail = "no TCP connection for TLS: " + error;
     return out;
   }
