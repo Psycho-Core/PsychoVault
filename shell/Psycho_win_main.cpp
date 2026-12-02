@@ -19,6 +19,7 @@
 #include "../runtime/apphost/Psycho_apphost.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
 #include "../platform/Psycho_net_errors.hpp"
+#include "../platform/Psycho_nettest.hpp"
 #include "../platform/Psycho_tls_policy.hpp"
 #include "../runtime/diagnostics/Psycho_diagnostics_page.hpp"
 #include "../runtime/content/Psycho_content.hpp"
@@ -717,15 +718,33 @@ void Session::run() {
   Host::Fetcher fetcher = [&](const std::string &link, ResourceType type) {
     auto parsed = parse_url(link);
     if (const std::string diagnostics = diagnostics_page_name(link); !diagnostics.empty()) {
-      // S038: no probe adapters are wired in P1, so nettest reports every stage
-      // as unavailable. The real network stages arrive with P4.
+      // The six nettest stages run the same code a page load uses (see platform/Psycho_nettest.hpp), under this
+      // tab's network policy, so a proxy, a VPN or DNS over HTTPS changes what they measure.
       Resource resource;
       resource.url = parsed->href();
       resource.mime = "text/html; charset=utf-8";
       resource.ok = true;
       resource.status = 200;
       if (diagnostics == "nettest") {
-        resource.text = rt::render_nettest_page(rt::DiagnosticsService({}).run_nettest());
+        rt::DiagnosticsService::Seams probes;
+        auto adapt = [this](ProbeOutcome (*probe)(const NetworkPolicy &, const NettestTarget &)) {
+          return std::function<rt::DiagnosticProbeResult()>([this, probe] {
+            const ProbeOutcome outcome = probe(policy, NettestTarget{});
+            // A probe that cannot run at all (no TLS provider) is reported as unavailable, never as a pass.
+            if (!outcome.unavailable.empty()) throw std::runtime_error(outcome.unavailable);
+            rt::DiagnosticProbeResult result;
+            result.ok = outcome.ok;
+            result.detail = outcome.detail;
+            return result;
+          });
+        };
+        probes.dns = adapt(nettest_dns);
+        probes.tcp = adapt(nettest_tcp);
+        probes.tls = adapt(nettest_tls);
+        probes.http = adapt(nettest_http);
+        probes.proxy = adapt(nettest_proxy);
+        probes.dns_leak = adapt(nettest_dns_leak);
+        resource.text = rt::render_nettest_page(rt::DiagnosticsService(std::move(probes)).run_nettest());
       } else {
         rt::DiagnosticsService::Seams seams;
         if (g_version_known) {
@@ -1111,7 +1130,7 @@ struct Browser {
       const std::string what = task.payload.str("what");
       if (what == "history") profile.clear_history();
       else if (what == "cookies") { cookies.clear(); profile.cookies = cookies.to_json(); }
-      else if (what == "siteData") { std::lock_guard<std::mutex> state_lock(profile_state_mutex); local_storage.clear_all(); own_cache_clear(); }
+      else if (what == "siteData") { std::lock_guard<std::mutex> state_lock(profile_state_mutex); local_storage.clear_all(); own_cache_clear(); std::error_code ignored; std::filesystem::remove(profile.directory + "/http-cache.json", ignored); }
       else if (what == "tabs") { profile.session_tabs.clear(); profile.session_pinned.clear(); profile.session_muted.clear(); }
       else if (what == "downloads") downloads.clear_finished();
       else return true;
@@ -1588,7 +1607,11 @@ struct Browser {
   ~Browser() {
     stop_all_sessions();
     profile.clear_running_marker();
+    if (own_stack_enabled() && !private_mode && !profile.clear_on_exit)
+      own_cache_save(profile.directory + "/http-cache.json");
     if (profile.clear_on_exit && !private_mode) {
+      std::error_code ignored;
+      std::filesystem::remove(profile.directory + "/http-cache.json", ignored);
       // "Clear on exit" is a choice: "cache" empties what sites stored (their local storage); "all" also
       // clears history, cookies and the finished downloads.
       const std::string mode = profile.extra_settings.str("clearOnExit", "all");
@@ -6785,6 +6808,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
   if (command.own_net || b.profile.extra_settings.flag("ownNetwork")) set_own_stack_enabled(true);
   // DNS over HTTPS (Settings > Privacy): the mode and the server template, for names my own stack looks up.
   set_own_stack_dns(b.profile.extra_settings.str("doh", "off"), b.profile.extra_settings.str("dohTemplate", ""));
+  // The cache's disk tier: only for a normal (not private) window with my own stack on.
+  if (own_stack_enabled() && !private_mode) own_cache_load(b.profile.directory + "/http-cache.json");
   if (!command.no_chrome && (command.chrome || !command.smoke || command.smoke_settings)) b.enable_chrome();
   b.start_tick = GetTickCount();
   if (smoke && !capture.empty() && (command.smoke_chrome || command.smoke_settings)) {

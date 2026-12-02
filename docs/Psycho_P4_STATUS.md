@@ -243,3 +243,35 @@ itself and the reload after "Proceed" (shell code, compile-checked only); that S
 (no measurement was made); the TLS 1.2 floor against a real TLS 1.0-only server (a badssl.com check is in the
 live step but unobserved until the run). The address bar shows no "not secure" mark for an overridden page yet;
 the status line says so once.
+
+## Found while closing P4: the nettest page had no probes at all
+
+`psychovault://nettest` is named in the exit gate, and its six stages (dns, tcp, tls, http, proxy, dns-leak) had **no
+probe wired in the shell**: it printed "no network adapter is wired for this stage" for every stage, with a comment
+that "the real network stages arrive with P4". They are now real (`platform/Psycho_nettest.*`), run under the tab's
+own network policy by the same code a page load uses, and each says what it measured and what it could not see:
+
+- **dns:** resolves the test host through the stack's own resolver (DoH if on) and shows addresses and time; with a
+  proxy configured it says the proxy does the lookup and measures nothing.
+- **tcp:** connects to the first address (or to the proxy when one carries the traffic) and shows the time.
+- **tls:** a real handshake with the certificate subject it trusted, or the exact failure and its code; plain-http
+  targets say there is no TLS to test; a build without a TLS provider reports the stage as *unavailable*, never as a pass.
+- **http:** a real GET through the browser's request path, with status, bytes, time and which stack served it.
+- **proxy:** with no proxy it says so plainly (nothing tested); with one it fetches through the tunnel and reports it.
+- **dns-leak:** with a proxy, requests an invented name through it and counts how many times *this browser* asked
+  the operating system about that name (the detector was shown to move when a lookup is made). It says in the result
+  that it cannot see what the proxy or the network's resolvers do, so it is **not proof against a leak elsewhere**.
+
+Evidence: 8 unit checks (a real SOCKS5 proxy on loopback for the proxy and leak stages; bypass and fail-closed cases)
+and 4 real-socket tests of the six stages through `pv-net --nettest` (a working server, an unresolvable name, a closed
+port, a 404, TLS unavailable on Linux, and on Windows the self-signed certificate refused and then allowed). CI now has
+a **strict** step: every stage against `https://example.com/` and `https://www.wikipedia.org/` over real DNS and
+Schannel, three attempts each, failing the build if a target never passes all six. **Not tested:** the nettest *page*
+inside the running app (the adapter that feeds these probes to the page is compile-checked only; its rendering was
+not looked at).
+
+Also in this round: the TLS handshake now has a hard overall deadline (a badssl.com handshake had overrun a 20 s
+limit by three seconds); and the cache has a **disk tier** (`http-cache.json` in the profile: base64 bodies, at most
+48 MB newest first, nothing older than 14 days, loaded at start and saved at exit for a normal window with my stack
+on, never for a private window, deleted by clearing site data and by clear-on-exit; tested across two real
+processes: the second never reached the server).

@@ -358,21 +358,35 @@ void HttpCache::invalidate_after(const CacheRequest &request, const HttpResponse
   }
 }
 
-Json HttpCache::to_json() const {
-  Json list = Json::make_array();
+Json HttpCache::to_json(size_t max_bytes, double now, double max_age_seconds) const {
+  std::vector<const CacheEntry *> all;
   for (const auto &bucket : store_)
     for (const auto &e : bucket.second) {
-      Json item = Json::make_object();
-      item.set("key", e.key); item.set("partition", e.partition); item.set("status", e.status); item.set("reason", e.reason);
-      item.set("body", e.body); item.set("requestTime", e.request_time); item.set("responseTime", e.response_time); item.set("lastUsed", e.last_used);
-      auto pairs = [](const HeaderList &headers) {
-        Json out = Json::make_array();
-        for (const auto &h : headers) { Json p = Json::make_array(); p.array.push_back(Json(h.first)); p.array.push_back(Json(h.second)); out.array.push_back(std::move(p)); }
-        return out;
-      };
-      item.set("headers", pairs(e.headers)); item.set("vary", pairs(e.vary_request));
-      list.array.push_back(std::move(item));
+      if (max_age_seconds > 0 && now - e.response_time > max_age_seconds) continue;
+      all.push_back(&e);
     }
+  // The most recently used entries first, so a size bound drops the coldest.
+  std::stable_sort(all.begin(), all.end(), [](const CacheEntry *a, const CacheEntry *b) { return a->last_used > b->last_used; });
+  Json list = Json::make_array();
+  size_t used = 0;
+  for (const CacheEntry *entry : all) {
+    const CacheEntry &e = *entry;
+    size_t cost = e.body.size() * 4 / 3 + e.key.size() + 128;
+    for (const auto &h : e.headers) cost += h.first.size() + h.second.size() + 8;
+    if (used + cost > max_bytes) continue;
+    used += cost;
+    Json item = Json::make_object();
+    item.set("key", e.key); item.set("partition", e.partition); item.set("status", e.status); item.set("reason", e.reason);
+    item.set("bodyB64", base64_encode(Bytes(e.body.begin(), e.body.end())));
+    item.set("requestTime", e.request_time); item.set("responseTime", e.response_time); item.set("lastUsed", e.last_used);
+    auto pairs = [](const HeaderList &headers) {
+      Json out = Json::make_array();
+      for (const auto &h : headers) { Json p = Json::make_array(); p.array.push_back(Json(h.first)); p.array.push_back(Json(h.second)); out.array.push_back(std::move(p)); }
+      return out;
+    };
+    item.set("headers", pairs(e.headers)); item.set("vary", pairs(e.vary_request));
+    list.array.push_back(std::move(item));
+  }
   return list;
 }
 
@@ -391,7 +405,12 @@ void HttpCache::from_json(const Json &json) {
     if (item.type != Json::Type::Object) continue;
     CacheEntry e;
     e.key = item.str("key"); e.partition = item.str("partition"); e.status = int(item.num("status", 0)); e.reason = item.str("reason");
-    e.body = item.str("body"); e.request_time = item.num("requestTime", 0); e.response_time = item.num("responseTime", 0); e.last_used = item.num("lastUsed", 0);
+    if (const Json *encoded = item.find("bodyB64")) {
+      if (encoded->type == Json::Type::String) { const Bytes raw = base64_decode(encoded->string); e.body.assign(raw.begin(), raw.end()); }
+    } else {
+      e.body = item.str("body");
+    }
+    e.request_time = item.num("requestTime", 0); e.response_time = item.num("responseTime", 0); e.last_used = item.num("lastUsed", 0);
     e.headers = pairs(item.find("headers")); e.vary_request = pairs(item.find("vary"));
     if (e.key.empty() || e.status == 0) continue;
     clock_ = std::max(clock_, e.last_used);

@@ -73,7 +73,10 @@ public:
   size_t entries() const;
   size_t bytes() const { return bytes_; }
 
-  Json to_json() const;
+  // For the disk tier. Bodies are written as base64 (a body is bytes, not text). `max_bytes` bounds what is written:
+  // the most recently used entries are kept first; `max_age_seconds` drops entries whose answer is older than that
+  // (relative to `now`). from_json also reads the older form with the body as plain text.
+  Json to_json(size_t max_bytes = size_t(-1), double now = 0, double max_age_seconds = 0) const;
   void from_json(const Json &json);
 
 private:

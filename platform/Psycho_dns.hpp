@@ -90,5 +90,7 @@ private:
 
 // The system resolver on this platform (getaddrinfo). Maps the platform's failures onto my codes.
 DnsResolver::Seams system_dns_seams();
+// How many names the operating system's resolver has been asked to look up by this process through those seams.
+uint64_t system_dns_lookups();
 
 } // namespace pv

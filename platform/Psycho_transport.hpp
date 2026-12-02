@@ -118,8 +118,10 @@ public:
   Stream *under_ = nullptr;
   // I wrap any stream, not just a socket, which is what lets an HTTPS proxy and
   // an HTTPS origin stack their encryption the way a browser needs.
+  // `timeout_ms` bounds the whole handshake, not each read in it: a server that answers a little at a time cannot
+  // keep a connection attempt alive past it.
   static std::unique_ptr<TlsStream> open(Stream &underneath, const std::string &server_name,
-                                         std::string &error);
+                                         std::string &error, int timeout_ms = 20000);
   bool write_all(const uint8_t *data, size_t size, std::string &error) override;
   bool read_some(uint8_t *out, size_t capacity, size_t &got, std::string &error) override;
   bool alive() const override;

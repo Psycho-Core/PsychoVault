@@ -200,7 +200,8 @@ bool shared_credentials(CredHandle &out, std::string &error) {
 } // namespace
 
 std::unique_ptr<TlsStream> TlsStream::open(Stream &underneath, const std::string &server_name,
-                                           std::string &error) {
+                                           std::string &error, int timeout_ms) {
+  const ULONGLONG handshake_deadline = GetTickCount64() + ULONGLONG((std::max)(1, timeout_ms));
   auto stream = std::unique_ptr<TlsStream>(new TlsStream());
   auto &impl = *stream->impl_;
   impl.server_name = server_name;
@@ -243,15 +244,27 @@ std::unique_ptr<TlsStream> TlsStream::open(Stream &underneath, const std::string
         return nullptr;
     }
     auto read_more = [&]() {
-      uint8_t chunk[16384];
-      size_t got = 0;
-      if (!underneath.read_some(chunk, sizeof chunk, got, error) || got == 0) {
+      // Each wait is at most a second and the handshake's own deadline is checked between waits, so a server
+      // that dribbles bytes cannot stretch the handshake past the request's time limit.
+      for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= handshake_deadline) {
+          error = kReadTimedOut;
+          return false;
+        }
+        underneath.set_read_timeout(int((std::min<ULONGLONG>)(1000, handshake_deadline - now)));
+        uint8_t chunk[16384];
+        size_t got = 0;
+        error.clear();
+        if (underneath.read_some(chunk, sizeof chunk, got, error) && got > 0) {
+          impl.incoming.insert(impl.incoming.end(), chunk, chunk + got);
+          return true;
+        }
+        if (error == kReadTimedOut) continue;   // nothing yet; the loop checks the deadline
         if (error.empty())
           error = "the server closed during the TLS handshake";
         return false;
       }
-      impl.incoming.insert(impl.incoming.end(), chunk, chunk + got);
-      return true;
     };
     if (status == SEC_E_INCOMPLETE_MESSAGE) {
       // The server's message is split across reads. What I hold is the start of it, so it stays, and the next
@@ -448,7 +461,7 @@ bool TlsStream::alive() const {
 #else // not Windows
 
 std::unique_ptr<TlsStream> TlsStream::open(Stream &, const std::string &server_name,
-                                           std::string &error) {
+                                           std::string &error, int) {
   error = "This build has no TLS provider, so I refuse " + server_name +
           " rather than send anything unencrypted";
   return nullptr;

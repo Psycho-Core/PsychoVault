@@ -15,6 +15,7 @@
 #include "../platform/Psycho_redirect.hpp"
 #include "../platform/Psycho_net_errors.hpp"
 #include "../platform/Psycho_tls_policy.hpp"
+#include "../platform/Psycho_nettest.hpp"
 #include "../engine/Psycho_headers.hpp"
 #include "../platform/Psycho_cache.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
@@ -3369,6 +3370,41 @@ int main() {
     CHECK(std::string(cert_verdict_name(CertVerdict::WrongName)) == "wrong-name" && std::string(cert_verdict_name(CertVerdict::Untrusted)) == "untrusted");
     tls_clear_failures();
   }
+  // ---- The nettest proxy and dns-leak stages, with a real SOCKS5 proxy on loopback.
+  {
+    // The fixture serves exactly as many connections as it has replies: the proxy stage makes one and the leak stage one.
+    LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", "tunnelled page"}, {"200 OK", "tunnelled page"}});
+    NetworkPolicy via;
+    via.proxy.mode = ProxyConfig::Mode::FixedServers;
+    via.proxy.single.scheme = "socks5"; via.proxy.single.host = "127.0.0.1"; via.proxy.single.port = proxy.port;
+    via.user_agent = "PsychoVault-test";
+    NettestTarget target;
+    target.scheme = "http"; target.host = "example.test"; target.port = 80; target.path = "/"; target.timeout_ms = 5000;
+    NetworkPolicy direct;
+    CHECK(nettest_proxy(direct, target).ok && nettest_proxy(direct, target).detail.find("No proxy") != std::string::npos);
+    CHECK(nettest_dns_leak(direct, target).ok && nettest_dns_leak(direct, target).detail.find("no proxied name") != std::string::npos);
+    const ProbeOutcome carried = nettest_proxy(via, target);
+    CHECK(carried.ok && carried.detail.find("socks5 proxy 127.0.0.1:") != std::string::npos);
+    CHECK(nettest_dns(via, target).ok && nettest_dns(via, target).detail.find("proxy looks the name up") != std::string::npos);
+    // The leak stage: a proxied request for an invented name asks the operating system about nothing...
+    const uint64_t before = system_dns_lookups();
+    const ProbeOutcome leak = nettest_dns_leak(via, target);
+    CHECK(leak.ok && system_dns_lookups() == before && leak.detail.find("0 name lookups") != std::string::npos);
+    // ...and the detector can see a lookup when one is made (otherwise "0" would prove nothing).
+    std::vector<IpAddress> sink;
+    DnsFailure sink_failure;
+    own_stack_resolve("sensitivity-check.invalid", sink, sink_failure);
+    CHECK(system_dns_lookups() > before);
+    // A proxy that bypasses this destination is not carrying it.
+    NetworkPolicy bypass = via;
+    bypass.proxy.bypass = {"example.test"};
+    CHECK(nettest_proxy(bypass, target).detail.find("straight out") != std::string::npos);
+    // A fail-closed configuration with no usable server refuses rather than going direct.
+    NetworkPolicy closed;
+    closed.proxy.mode = ProxyConfig::Mode::FixedServers;
+    closed.proxy.fail_closed = true;
+    CHECK(!nettest_proxy(closed, target).ok && !nettest_tcp(closed, target).ok);
+  }
   // ---- URL resolution: the examples of RFC 3986 section 5.4 (base http://a/b/c/d;p?q) and the trailing slash.
   {
     const Url base = *parse_url("http://a/b/c/d;p?q");
@@ -3697,6 +3733,35 @@ int main() {
       cache.store(request("https://a.test/3"), response(200, {{"Cache-Control", "max-age=600"}}, std::string(1200, 'c')), T + 3, T + 3);
       CHECK(cache.lookup(request("https://a.test/1"), T + 4).decision == CacheDecision::Fresh && cache.lookup(request("https://a.test/3"), T + 4).decision == CacheDecision::Fresh &&
             cache.lookup(request("https://a.test/2"), T + 4).decision == CacheDecision::Miss);
+      {  // The disk tier: a body is bytes (every value), older answers and the coldest entries can be dropped, and a damaged entry is skipped.
+        HttpCache disk;
+        std::string binary;
+        for (int i = 0; i < 256; ++i) binary.push_back(char(i));
+        disk.store(request("https://a.test/bin"), response(200, {{"Cache-Control", "max-age=600"}, {"Content-Type", "application/octet-stream"}}, binary), T, T);
+        disk.store(request("https://a.test/old"), response(200, {{"Cache-Control", "max-age=600"}}, "old"), T - 40 * 86400.0, T - 40 * 86400.0);
+        disk.store(request("https://a.test/big"), response(200, {{"Cache-Control", "max-age=600"}}, std::string(5000, 'z')), T + 1, T + 1);
+        const std::string text = disk.to_json().dump();
+        CHECK(Json::parse(text).has_value() && text.find("bodyB64") != std::string::npos);
+        HttpCache back;
+        back.from_json(*Json::parse(text));
+        CHECK(back.entries() == 3 && back.lookup(request("https://a.test/bin"), T + 5).entry.body == binary);
+        HttpCache aged;
+        aged.from_json(disk.to_json(size_t(-1), T + 10, 14 * 86400.0));
+        CHECK(aged.entries() == 2 && aged.lookup(request("https://a.test/old"), T + 5).decision == CacheDecision::Miss);   // older than 14 days
+        disk.lookup(request("https://a.test/bin"), T + 100);                                                           // the binary entry is now the most recently used
+        HttpCache small_copy;
+        small_copy.from_json(disk.to_json(600));
+        CHECK(small_copy.entries() >= 1 && small_copy.entries() < 3 && small_copy.lookup(request("https://a.test/bin"), T + 105).decision == CacheDecision::Fresh);   // the coldest go first
+        Json damaged = Json::make_array();
+        Json bad = Json::make_object();
+        bad.set("key", ""); bad.set("status", 200);
+        damaged.array.push_back(bad);
+        damaged.array.push_back(Json("not an object"));
+        for (const Json &item : disk.to_json().array) damaged.array.push_back(item);
+        HttpCache survivors;
+        survivors.from_json(damaged);
+        CHECK(survivors.entries() == 3);
+      }
       HttpCache copy;
       copy.from_json(cache.to_json());
       CHECK(copy.entries() == cache.entries() && copy.lookup(request("https://a.test/3"), T + 5).entry.body == std::string(1200, 'c'));
