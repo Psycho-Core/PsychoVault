@@ -484,6 +484,29 @@ jobs:
             Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
           }
 
+      - name: P4 exit gate - a real page from the live network renders in the running app, on my stack
+        shell: pwsh
+        run: |
+          # The app, with my own network stack, opens https://example.com/ in a second tab: real DNS, real TLS, a real
+          # fetch, then my engine renders what came back. Three attempts, because the internet is not mine.
+          $result = $null
+          for ($attempt = 1; $attempt -le 3 -and -not $result; $attempt++) {
+            $profileDir = Join-Path $env:GITHUB_WORKSPACE "build/live-page-profile-$attempt"
+            Remove-Item -Recurse -Force $profileDir -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force build/captures | Out-Null
+            $capture = "build/captures/live-page-$attempt.png"
+            $proc = Start-Process -FilePath '.\build\PsychoVault.exe' -ArgumentList @('--own-net','--smoke','--smoke-bridge-url','https://example.com/','--capture',$capture,'--profile',$profileDir) -PassThru
+            if (-not $proc.WaitForExit(120000)) { try { $proc.Kill($true) } catch {}; $proc.WaitForExit() }
+            "attempt ${attempt}: exit $($proc.ExitCode)" | Tee-Object -Append build/live-page.txt
+            if (Test-Path "$capture.flow.json") {
+              $report = Get-Content "$capture.flow.json" -Raw | ConvertFrom-Json
+              ($report | ConvertTo-Json -Compress) | Tee-Object -Append build/live-page.txt
+              if ($proc.ExitCode -eq 0 -and $report.result -eq 'passed' -and $report.actualUrl -like 'https://example.com*' -and $report.targetRendererReady -and -not $report.targetError -and $report.ownStack -and $report.ownStackRequests -ge 1) { $result = $report }
+            }
+            if (-not $result) { Start-Sleep -Seconds 5 }
+          }
+          if (-not $result) { throw 'a live https page did not render in the running app on my own stack' }
+          Write-Host "LIVE PAGE: '$($result.targetTitle)' rendered from $($result.actualUrl) through my stack ($($result.ownStackRequests) requests)"
       - name: Prove my single executable launches an isolated renderer child
         shell: pwsh
         run: |
