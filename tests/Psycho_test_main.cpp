@@ -9,6 +9,9 @@
 #include "../runtime/settings/Psycho_settings.hpp"
 #include "../runtime/vault/Psycho_vault_service.hpp"
 #include "../engine/Psycho_encoding.hpp"
+#include "../engine/Psycho_brotli.hpp"
+#include "../engine/Psycho_brotli_data.hpp"
+#include "Psycho_brotli_fixtures.hpp"
 #include "../platform/Psycho_dns.hpp"
 #include "../platform/Psycho_doh.hpp"
 #include "../platform/Psycho_http_client.hpp"
@@ -2402,13 +2405,13 @@ int main() {
   }
   {
     LoopbackProxy proxy(std::vector<std::pair<std::string, std::string>>{{"200 OK", "whatever"}});
-    proxy.content_encoding = "br";
+    proxy.content_encoding = "zstd";
     TunnelConfig config;
     config.proxy.scheme = "socks5";
     config.proxy.host = "127.0.0.1";
     config.proxy.port = proxy.port;
     Resource out = tunneled_fetch(*parse_url("http://encoded.test/page"), config, "GET", "", "", 5000, kMaxResourceBytes);
-    CHECK(!out.ok && out.error.find("cannot undo: br") != std::string::npos);
+    CHECK(!out.ok && out.error.find("cannot undo: zstd") != std::string::npos);
   }
   {
     // A redirect to another host must not carry the first host's cookies, and my
@@ -4398,7 +4401,7 @@ int main() {
     CHECK(decode_content_encoding("deflate", from_hex(kVec_dynamic_raw), 1 << 20, out, err) && out == dyn);  // raw, as some servers send
     CHECK(decode_content_encoding("identity", "plain", 1 << 20, out, err) && out == "plain");
     CHECK(decode_content_encoding("", "plain", 1 << 20, out, err) && out == "plain");
-    CHECK(!decode_content_encoding("br", "x", 1 << 20, out, err) && err.find("br") != std::string::npos);
+    CHECK(!decode_content_encoding("zstd", "x", 1 << 20, out, err) && err.find("zstd") != std::string::npos);
     // deflate then gzip on top: the server applied deflate first, so gzip comes off first.
     std::string twice;
     {
@@ -4417,6 +4420,74 @@ int main() {
     }
     CHECK(crc32_of(reinterpret_cast<const uint8_t *>("123456789"), 9) == 0xCBF43926u);
     CHECK(adler32_of(reinterpret_cast<const uint8_t *>("Wikipedia"), 9) == 0x11E60398u);
+  }
+
+  // ---- P4/S102: brotli (RFC 7932). Tables are checked against the lengths and CRC-32 values the RFC prints; the
+  // streams were made by Node's zlib (Google's reference encoder), so the decoder is checked against an encoder
+  // I did not write.
+  {
+    using namespace brotli_data;
+    auto crc = [](const unsigned char *p, size_t n) { return crc32_of(p, n); };
+    CHECK(sizeof(kDictionary) == 122784 && crc(kDictionary, sizeof(kDictionary)) == 0x5136cb04u);
+    CHECK(sizeof(kTransformBytes) == 648 && crc(kTransformBytes, sizeof(kTransformBytes)) == 0x3d965f81u);
+    CHECK(crc(kLut0, 256) == 0x8e91efb7u && crc(kLut1, 256) == 0xd01a32f4u && crc(kLut2, 256) == 0x0dd7a0d6u);
+    std::string out, err;
+    const size_t big = 1 << 24;
+    auto run = [&](const std::string &stream, size_t limit = size_t(1) << 24) {
+      return brotli_decode(reinterpret_cast<const uint8_t *>(stream.data()), stream.size(), limit, out, err);
+    };
+    CHECK(run(from_hex(kBr_hello)) && out == "hello hello hello");
+    CHECK(run(from_hex(kBr_dict_text)) && out == from_hex(kBr_dict_hex));  // uses the static dictionary
+    CHECK(run(from_hex(kBr_cyrillic)) && out == from_hex(kBr_cyrillic_hex));
+    CHECK(run(from_hex(kBr_empty)) && out.empty());
+    CHECK(run(std::string(1, char(6))) && out.empty());  // the RFC's own empty stream (11.1)
+    std::string html = "<!DOCTYPE html><html><head><title>Page</title></head><body>";
+    for (int i = 0; i < 60; ++i)
+      html += "<div class=\"item\" id=\"n" + std::to_string(i) + "\"><a href=\"/page/" + std::to_string(i) +
+              "\">Link number " + std::to_string(i) + "</a> &amp; text</div>\n";
+    html += "</body></html>";
+    CHECK(run(from_hex(kBr_html)) && out == html);
+    CHECK(run(from_hex(kBr_html_q5)) && out == html);  // a smaller window and another quality
+    // A 200 KB bomb in 26 bytes: the limit stops it, and nothing partial is returned.
+    CHECK(run(from_hex(kBr_bomb)) && out.size() == 200000);
+    CHECK(!run(from_hex(kBr_bomb), 100000) && out.empty() && err.find("larger") != std::string::npos);
+    // The RFC's trivial compressor (11.1): uncompressed meta-blocks, here 70000 bytes in two of them.
+    {
+      std::string u;
+      for (int i = 0; i < 70000; ++i) u.push_back(char((i * 31 + (i >> 8)) & 255));
+      std::string c(1, char(12));
+      size_t i = 0;
+      for (; i + 65535 < u.size(); i += 65536) {
+        c.push_back(char(248)); c.push_back(char(255)); c.push_back(char(15));
+        c.append(u, i, 65536);
+      }
+      if (i < u.size()) {
+        size_t r = u.size() - i - 1;
+        c.push_back(char((r & 31) << 3)); c.push_back(char(r >> 5)); c.push_back(char(8 + (r >> 13)));
+        c.append(u, i, r + 1);
+      }
+      c.push_back(char(3));
+      CHECK(run(c) && out == u);
+    }
+    // Damage is an error, never a partial success: every truncation, trailing bytes, and a reserved window size.
+    const std::string whole = from_hex(kBr_html);
+    for (size_t cut = 0; cut + 1 < whole.size(); cut += 7) CHECK(!run(whole.substr(0, cut)) && out.empty());
+    CHECK(!run(whole + "x") && err.find("extra data") != std::string::npos);
+    CHECK(!run(std::string(1, char(0x11))));  // WBITS pattern 0010001 is reserved
+    CHECK(!run(""));
+    // Corrupting any single byte never crashes or reads out of range; most are caught, none may hang.
+    int caught = 0;
+    for (size_t k = 0; k < whole.size(); ++k) {
+      std::string damaged = whole;
+      damaged[k] = char(damaged[k] ^ 0x5a);
+      if (!run(damaged, big)) ++caught;
+    }
+    CHECK(caught > int(whole.size()) / 2);
+    // Through Content-Encoding, alone and layered under gzip's neighbour list.
+    CHECK(decode_content_encoding("br", from_hex(kBr_html), 1 << 20, out, err) && out == html);
+    CHECK(decode_content_encoding("BR", from_hex(kBr_hello), 1 << 20, out, err) && out == "hello hello hello");
+    CHECK(!decode_content_encoding("br", "not brotli at all", 1 << 20, out, err) && !err.empty());
+    CHECK(std::string(supported_encodings()).find("br") != std::string::npos);
   }
   // ---- S088: the vault service creates, unlocks, locks, auto-locks and keeps entries; a list never carries
   // a password; a wrong passphrase reveals nothing; the file it writes opens again.

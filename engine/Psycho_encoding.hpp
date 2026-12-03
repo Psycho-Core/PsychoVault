@@ -19,7 +19,7 @@ bool gzip_decode(const std::string &in, size_t limit, std::string &out, std::str
 // zlib-wrapped DEFLATE, with Adler-32 checked.
 bool zlib_decode(const std::string &in, size_t limit, std::string &out, std::string &error);
 
-// Applies a Content-Encoding header value ("gzip", "deflate", "identity", or a list such as "deflate, gzip",
+// Applies a Content-Encoding header value ("gzip", "deflate", "br" (brotli, RFC 7932), "identity", or a list such as "deflate, gzip",
 // undone last-applied-first). "deflate" is zlib as the RFC says; servers that send raw DEFLATE are accepted,
 // as browsers do. An encoding I cannot undo is an error, never a silent pass-through. `limit` bounds the
 // decoded size, so a small compressed bomb cannot fill memory.

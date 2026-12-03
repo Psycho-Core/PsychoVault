@@ -1,5 +1,6 @@
 // PsychoVault original source. See Psycho_encoding.hpp.
 #include "Psycho_encoding.hpp"
+#include "Psycho_brotli.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -299,7 +300,7 @@ bool gzip_decode(const std::string &in, size_t limit, std::string &out, std::str
   return true;
 }
 
-const char *supported_encodings() { return "gzip, deflate"; }
+const char *supported_encodings() { return "gzip, deflate, br"; }
 
 bool decode_content_encoding(const std::string &header_value, const std::string &body, size_t limit,
                              std::string &out, std::string &error) {
@@ -328,6 +329,9 @@ bool decode_content_encoding(const std::string &header_value, const std::string 
         if (!inflate_raw(reinterpret_cast<const uint8_t *>(current.data()), current.size(), limit, next, used, raw_error))
           return fail(error, why);
       }
+    } else if (step == "br") {
+      if (!brotli_decode(reinterpret_cast<const uint8_t *>(current.data()), current.size(), limit, next, error))
+        return false;
     } else {
       return fail(error, "the server used a content encoding I cannot undo: " + step);
     }
