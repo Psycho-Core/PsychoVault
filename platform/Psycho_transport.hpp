@@ -9,6 +9,7 @@
 #include "Psycho_proxy.hpp"
 #include "../engine/Psycho_security.hpp"
 #include <cstdint>
+#include <memory>
 
 namespace pv {
 
@@ -89,6 +90,10 @@ public:
   virtual bool write_all(const uint8_t *data, size_t size, std::string &error) = 0;
   virtual bool read_some(uint8_t *out, size_t capacity, size_t &got, std::string &error) = 0;
   virtual bool alive() const = 0;
+  // The application protocol TLS agreed on (ALPN): "h2", "http/1.1", or empty when none was negotiated.
+  virtual std::string negotiated_protocol() const { return std::string(); }
+  // A protocol layer above the stream (HTTP/2 keeps its connection state here) so a pooled stream carries it.
+  std::shared_ptr<void> app_state;
 };
 
 class SocketStream : public Stream {

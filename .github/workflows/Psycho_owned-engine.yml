@@ -6,6 +6,11 @@ name: Build owned engine
 # docs/Psycho_BUILD-AND-RELEASE.md.
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "After a fully green build, publish it as a GitHub prerelease (tag v<Psycho_VERSION.txt>)"
+        type: boolean
+        default: false
 permissions:
   contents: read
 
@@ -16,6 +21,8 @@ concurrency:
 jobs:
   windows:
     name: Windows x64 owned engine
+    permissions:
+      contents: write   # only used by the last step, and only when publish_release is set
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -611,3 +618,18 @@ jobs:
             build/independent-golden-results/report.json
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Publish the prerelease (only when asked, only after every step above passed)
+        if: success() && inputs.publish_release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content Psycho_VERSION.txt -Raw).Trim()
+          $notes = "docs/Psycho_RELEASE-NOTES-$version.md"
+          if (-not (Test-Path $notes)) { Write-Host "::error::No release notes at $notes"; exit 1 }
+          $manifest = Get-Content build/PsychoVault-update.json -Raw | ConvertFrom-Json
+          $files = @('build/PsychoVault-update.json') + @($manifest.assets | ForEach-Object { "build/$($_.name)" })
+          foreach ($f in $files) { if (-not (Test-Path $f)) { Write-Host "::error::Missing release file $f"; exit 1 } }
+          gh release create "v$version" @files --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --prerelease --title "PsychoVault v$version - Windows x64 preview" --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

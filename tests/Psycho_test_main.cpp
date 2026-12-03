@@ -38,6 +38,7 @@
 using namespace pv;
 // The runtime section lives in its own translation unit at runtime/tests/; this
 // declaration is the only thing main knows about it.
+int run_h2_tests(int &shared);
 int run_runtime_bus_tests(int &shared);
 int run_runtime_integration_tests(int &shared);
 int run_renderer_harness_tests(int &shared);
@@ -6952,8 +6953,12 @@ int main() {
   std::cout.flush();
   int runtime_ok = 0;
   try {
+    std::cerr << "H2_TESTS_START\n";
+    runtime_ok = run_h2_tests(passed);
+    if (runtime_ok == 0) {
     std::cerr << "RUNTIME_BUS_TESTS_START\n";
     runtime_ok = run_runtime_bus_tests(passed);
+    }
     if (runtime_ok == 0) {
       std::cerr << "RUNTIME_INTEGRATION_TESTS_START\n";
       runtime_ok = run_runtime_integration_tests(passed);
