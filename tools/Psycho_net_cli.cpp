@@ -81,6 +81,8 @@ void watchdog() {
 
 int main(int argc, char **argv) {
   int timeout_ms = 20000, max_redirects = 10, body_bytes = 0;
+  bool h2c = false;
+  size_t post_bytes = 0;  // POST that many patterned bytes instead of a GET
   bool twice = false, reload = false, policy_mode = false, dnt = false, strip_referrer = false, cookies = false;
   bool nettest = false;
   std::string top_host, doh_mode = "off", doh_template, cache_file;
@@ -111,6 +113,9 @@ int main(int argc, char **argv) {
                               verdict == "expired" ? CertVerdict::Expired : verdict == "wrong-name" ? CertVerdict::WrongName : CertVerdict::Untrusted);
     }
     else if (arg == "--doh-mode" && i + 1 < argc) doh_mode = argv[++i];
+    else if (arg == "--no-h2") set_http2_enabled(false);
+    else if (arg == "--post-bytes" && i + 1 < argc) post_bytes = size_t(std::atoll(argv[++i]));
+    else if (arg == "--h2c") h2c = true;
     else if (arg == "--doh-template" && i + 1 < argc) doh_template = argv[++i];
     else if (arg == "--no-cache") own_cache_enable(false);
     else if (arg == "--top-host" && i + 1 < argc) top_host = argv[++i];
@@ -214,6 +219,12 @@ int main(int argc, char **argv) {
       request.port = int(parsed->effective_port());
       request.path = (parsed->path.empty() ? "/" : parsed->path) + (parsed->query.empty() ? "" : "?" + parsed->query);
       request.timeout_ms = timeout_ms;
+      request.h2_prior_knowledge = h2c;
+      if (post_bytes) {
+        request.method = "POST";
+        request.body.resize(post_bytes);
+        for (size_t k = 0; k < post_bytes; ++k) request.body[k] = char((k * 31 + (k >> 8)) & 255);
+      }
       request.headers = {{"Accept", "*/*"}, {"Accept-Encoding", supported_encodings()}, {"User-Agent", "PsychoVault-net/0.1"}};
       FollowOptions options;
       options.max_redirects = max_redirects;
@@ -238,6 +249,7 @@ int main(int argc, char **argv) {
         const HttpResponse &response = result.last.response;
         std::string body = response.body, encoding = header(response, "Content-Encoding"), why;
         out.set("status", response.status);
+        out.set("protocol", response.protocol);
         out.set("contentType", header(response, "Content-Type"));
         out.set("contentEncoding", encoding);
         out.set("wireBytes", double(body.size()));

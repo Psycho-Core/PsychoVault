@@ -64,6 +64,8 @@ struct FetchRequest {
   int timeout_ms = 30000;           // the whole exchange, not one read
   size_t max_bytes = kMaxResourceBytes;
   const std::atomic<bool> *cancel = nullptr;
+  // Speak cleartext HTTP/2 straight away (RFC 9113 3.3, "prior knowledge"). For tests against an h2c server.
+  bool h2_prior_knowledge = false;
 };
 
 struct FetchResult {
@@ -89,7 +91,13 @@ private:
   std::function<uint64_t()> now_;
 };
 
-// The connector for real use: my DNS policy, a socket, and TLS for https (Windows).
-ConnectionPool::Connector make_connector(DnsResolver &resolver);
+// HTTP/2 over TLS is offered through ALPN unless switched off. On by default; a server that does not pick h2
+// gets HTTP/1.1 as before.
+void set_http2_enabled(bool enabled);
+bool http2_enabled();
+
+// The connector for real use: my DNS policy, a socket, and TLS for https (Windows). `allow_h2` false keeps one
+// connector on HTTP/1.1 whatever the global switch says (DNS over HTTPS uses that).
+ConnectionPool::Connector make_connector(DnsResolver &resolver, bool allow_h2 = true);
 
 } // namespace pv

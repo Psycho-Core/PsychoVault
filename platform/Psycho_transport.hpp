@@ -125,11 +125,13 @@ public:
   // an HTTPS origin stack their encryption the way a browser needs.
   // `timeout_ms` bounds the whole handshake, not each read in it: a server that answers a little at a time cannot
   // keep a connection attempt alive past it.
+  // `offer_h2` adds ALPN ("h2", then "http/1.1") to the handshake; negotiated_protocol() says what the server chose.
   static std::unique_ptr<TlsStream> open(Stream &underneath, const std::string &server_name,
-                                         std::string &error, int timeout_ms = 20000);
+                                         std::string &error, int timeout_ms = 20000, bool offer_h2 = false);
   bool write_all(const uint8_t *data, size_t size, std::string &error) override;
   bool read_some(uint8_t *out, size_t capacity, size_t &got, std::string &error) override;
   bool alive() const override;
+  std::string negotiated_protocol() const override;
   void set_read_timeout(int milliseconds) override {
     if (under_) under_->set_read_timeout(milliseconds);
   }
@@ -174,6 +176,7 @@ struct HttpResponse {
   // body ended exactly where its framing said it would, and nothing extra arrived behind it.
   bool reusable = false;
   int minor_version = 1;
+  std::string protocol = "http/1.1";  // "h2" when HTTP/2 carried it
 };
 
 // One HTTP/1.1 exchange over whatever stream I am given: status line, headers,

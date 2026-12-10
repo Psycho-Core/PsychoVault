@@ -66,6 +66,31 @@ jobs:
             foreach ($line in (Get-Content build/net-cli-tests.txt)) { Write-Host "::error title=Network stack tests::$line" }
             exit $LASTEXITCODE
           }
+      - name: My HTTP/2 client against Node's HTTP/2 server (S105)
+        shell: pwsh
+        env:
+          PV_NET: build\pv-net.exe
+        run: |
+          python tests/Psycho_h2_interop_tests.py 2>&1 | Tee-Object build/h2-interop-tests.txt
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($line in (Get-Content build/h2-interop-tests.txt)) { Write-Host "::error title=HTTP/2 interop::$line" }
+            exit $LASTEXITCODE
+          }
+      - name: HTTP/2 over TLS (ALPN) and brotli against real servers (S105/S102, report only)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # Which protocol each server chose through Schannel ALPN, and whether a br body decoded. One JSON line per
+          # fetch, then a plain summary. A report first; it becomes a gate once there is a run to judge it by.
+          $sites = 'https://www.cloudflare.com/','https://www.google.com/','https://github.com/','https://en.wikipedia.org/','https://www.mozilla.org/','https://developer.mozilla.org/','https://www.python.org/','https://go.dev/','https://www.w3.org/','https://example.com/'
+          $lines = & .\build\pv-net.exe --timeout-ms 20000 @sites 2>&1
+          $lines | Tee-Object build/h2-live.txt | Out-Null
+          $rows = $lines | Where-Object { $_ -like '{*' } | ForEach-Object { $_ | ConvertFrom-Json }
+          foreach ($r in $rows) { Write-Host ("H2LIVE {0} ok={1} protocol={2} encoding='{3}' status={4} err={5}" -f $r.url, $r.ok, $r.protocol, $r.contentEncoding, $r.status, $r.error) }
+          $h2 = @($rows | Where-Object { $_.ok -and $_.protocol -eq 'h2' }).Count
+          $br = @($rows | Where-Object { $_.ok -and $_.contentEncoding -eq 'br' }).Count
+          "## HTTP/2 and brotli live`n$h2 of $($rows.Count) fetches used HTTP/2; $br decoded a brotli body" | Add-Content $env:GITHUB_STEP_SUMMARY
+          Write-Host "H2LIVE-SUMMARY h2=$h2 br=$br of $($rows.Count)"
       - name: P4 exit gate - every nettest stage against the real internet (S113)
         shell: pwsh
         run: |

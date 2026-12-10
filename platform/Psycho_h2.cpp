@@ -966,6 +966,7 @@ bool h2_exchange(Stream &stream, const HttpRequest &request, bool https, HttpRes
   response.bytes.assign(response.body.begin(), response.body.end());
   response.chunked = false;
   response.minor_version = 1;
+  response.protocol = "h2";
   response.reusable = client->usable();
   client->forget(id);
   return true;

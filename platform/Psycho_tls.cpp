@@ -41,6 +41,7 @@ struct TlsStream::Impl {
   std::string server_name;
   // The subject from the certificate, filled in once the handshake is verified.
   std::string subject;
+  std::string alpn;         // the application protocol the server chose ("h2", "http/1.1"), or empty
   bool overridden = false;  // the person chose to go on past a certificate failure for this connection
   bool owns_credentials = false;
   Bytes incoming, plain;
@@ -200,7 +201,7 @@ bool shared_credentials(CredHandle &out, std::string &error) {
 } // namespace
 
 std::unique_ptr<TlsStream> TlsStream::open(Stream &underneath, const std::string &server_name,
-                                           std::string &error, int timeout_ms) {
+                                           std::string &error, int timeout_ms, bool offer_h2) {
   const ULONGLONG handshake_deadline = GetTickCount64() + ULONGLONG((std::max)(1, timeout_ms));
   auto stream = std::unique_ptr<TlsStream>(new TlsStream());
   auto &impl = *stream->impl_;
@@ -214,6 +215,21 @@ std::unique_ptr<TlsStream> TlsStream::open(Stream &underneath, const std::string
                         ISC_REQ_EXTENDED_ERROR | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM |
                         ISC_REQ_MANUAL_CRED_VALIDATION;
   bool first = true;
+  // ALPN (RFC 7301) as Schannel takes it: a SEC_APPLICATION_PROTOCOLS block, passed on the first call only.
+  // Layout: ULONG ProtocolListsSize; { ULONG ProtoNegoExt = ALPN(2); USHORT ProtocolListSize; list bytes }.
+  std::vector<uint8_t> alpn_block;
+  if (offer_h2) {
+    static const uint8_t kList[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    const uint32_t ext = SecApplicationProtocolNegotiationExt_ALPN;
+    const uint16_t list_size = sizeof kList;
+    const uint32_t lists_size = uint32_t(sizeof ext + sizeof list_size + list_size);
+    alpn_block.resize(sizeof lists_size + lists_size);
+    uint8_t *w = alpn_block.data();
+    std::memcpy(w, &lists_size, sizeof lists_size); w += sizeof lists_size;
+    std::memcpy(w, &ext, sizeof ext); w += sizeof ext;
+    std::memcpy(w, &list_size, sizeof list_size); w += sizeof list_size;
+    std::memcpy(w, kList, sizeof kList);
+  }
   for (int round = 0; round < 64; ++round) {
     SecBuffer out_buffer{};
     out_buffer.BufferType = SECBUFFER_TOKEN;
@@ -230,10 +246,18 @@ std::unique_ptr<TlsStream> TlsStream::open(Stream &underneath, const std::string
       in_buffers[1].BufferType = SECBUFFER_EMPTY;
     }
     DWORD attributes = 0;
+    SecBuffer alpn_buffer{};
+    SecBufferDesc alpn_desc{SECBUFFER_VERSION, 1, &alpn_buffer};
+    const bool offer_now = first && !alpn_block.empty();
+    if (offer_now) {
+      alpn_buffer.BufferType = SECBUFFER_APPLICATION_PROTOCOLS;
+      alpn_buffer.pvBuffer = alpn_block.data();
+      alpn_buffer.cbBuffer = DWORD(alpn_block.size());
+    }
     SECURITY_STATUS status =
         InitializeSecurityContextW(&impl.credentials, first ? nullptr : &impl.context,
                                    const_cast<wchar_t *>(wide_name.c_str()), request_flags, 0, 0,
-                                   have_input ? &in_desc : nullptr, 0,
+                                   have_input ? &in_desc : (offer_now ? &alpn_desc : nullptr), 0,
                                    &impl.context, &out_desc, &attributes, &expiry);
     first = false;
     if (out_buffer.cbBuffer > 0 && out_buffer.pvBuffer) {
@@ -291,6 +315,13 @@ std::unique_ptr<TlsStream> TlsStream::open(Stream &underneath, const std::string
   if (!impl.context.dwLower && !impl.context.dwUpper) {
     error = "the TLS handshake with " + server_name + " did not finish";
     return nullptr;
+  }
+  if (offer_h2) {
+    SecPkgContext_ApplicationProtocol chosen{};
+    if (QueryContextAttributesW(&impl.context, SECPKG_ATTR_APPLICATION_PROTOCOL, &chosen) == SEC_E_OK &&
+        chosen.ProtoNegoStatus == SecApplicationProtocolNegotiationStatus_Success && chosen.ProtocolIdSize > 0 &&
+        chosen.ProtocolIdSize <= sizeof chosen.ProtocolId)
+      impl.alpn.assign(reinterpret_cast<const char *>(chosen.ProtocolId), chosen.ProtocolIdSize);
   }
   if (QueryContextAttributesW(&impl.context, SECPKG_ATTR_STREAM_SIZES, &impl.sizes) != SEC_E_OK) {
     error = "TLS is up but the provider gave me no stream sizes";
@@ -458,10 +489,14 @@ bool TlsStream::alive() const {
   return impl_ && impl_->alive;
 }
 
+std::string TlsStream::negotiated_protocol() const {
+  return impl_ ? impl_->alpn : std::string();
+}
+
 #else // not Windows
 
 std::unique_ptr<TlsStream> TlsStream::open(Stream &, const std::string &server_name,
-                                           std::string &error, int) {
+                                           std::string &error, int, bool) {
   error = "This build has no TLS provider, so I refuse " + server_name +
           " rather than send anything unencrypted";
   return nullptr;
@@ -477,6 +512,9 @@ bool TlsStream::read_some(uint8_t *, size_t, size_t &got, std::string &error) {
 }
 bool TlsStream::alive() const {
   return false;
+}
+std::string TlsStream::negotiated_protocol() const {
+  return std::string();
 }
 #endif
 } // namespace pv

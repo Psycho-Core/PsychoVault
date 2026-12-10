@@ -27,7 +27,7 @@ DohConfig doh_config() {
 
 struct Stack {
   DnsResolver bootstrap{system_dns_seams()};
-  ConnectionPool doh_pool{make_connector(bootstrap), [] { return uint64_t(now_ms()); }};
+  ConnectionPool doh_pool{make_connector(bootstrap, false), [] { return uint64_t(now_ms()); }};
   HttpClient doh_client{doh_pool, [] { return uint64_t(now_ms()); }};
   static DnsResolver::Seams dns_seams(Stack &self) {
     DnsResolver::Seams seams = system_dns_seams();

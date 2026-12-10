@@ -1,5 +1,6 @@
 // PsychoVault original source. See Psycho_http_client.hpp.
 #include "Psycho_http_client.hpp"
+#include "Psycho_h2.hpp"
 #include "Psycho_net_errors.hpp"
 #include <algorithm>
 #include <cctype>
@@ -163,7 +164,8 @@ FetchResult HttpClient::fetch(const FetchRequest &request) {
     result.error_code = code;
     return result;
   }
-  const PoolKey key{request.scheme, request.host, request.port};
+  const bool h2c = request.h2_prior_knowledge && request.scheme == "http";
+  const PoolKey key{h2c ? std::string("h2c") : request.scheme, request.host, request.port};
   const uint64_t deadline = now_() + uint64_t((std::max)(1, request.timeout_ms));
   for (int attempt = 0; attempt < 2; ++attempt) {
     bool reused = false;
@@ -195,7 +197,16 @@ FetchResult HttpClient::fetch(const FetchRequest &request) {
     HttpResponse response;
     std::string exchange_error;
     net_stage("sending the request");
-    const bool ok = http_exchange(guarded, wire, response, exchange_error);
+    const bool use_h2 = h2c || stream->negotiated_protocol() == "h2";
+    bool ok;
+    if (use_h2) {
+      // The HTTP/2 connection state (SETTINGS, HPACK table, stream numbers) lives on the pooled stream.
+      guarded.app_state = stream->app_state;
+      ok = h2_exchange(guarded, wire, request.scheme == "https", response, exchange_error);
+      stream->app_state = guarded.app_state;
+    } else {
+      ok = http_exchange(guarded, wire, response, exchange_error);
+    }
     net_stage("between requests");
     if (ok) {
       result.ok = true;
@@ -230,8 +241,14 @@ FetchResult HttpClient::fetch(const FetchRequest &request) {
   return result;
 }
 
-ConnectionPool::Connector make_connector(DnsResolver &resolver) {
-  return [&resolver](const PoolKey &key, int timeout_ms, std::string &error) -> std::unique_ptr<Stream> {
+namespace {
+std::atomic<bool> g_http2{true};
+}
+void set_http2_enabled(bool enabled) { g_http2.store(enabled); }
+bool http2_enabled() { return g_http2.load(); }
+
+ConnectionPool::Connector make_connector(DnsResolver &resolver, bool allow_h2) {
+  return [&resolver, allow_h2](const PoolKey &key, int timeout_ms, std::string &error) -> std::unique_ptr<Stream> {
     std::vector<IpAddress> addresses;
     DnsFailure failure;
     net_stage("looking up the name");
@@ -254,9 +271,9 @@ ConnectionPool::Connector make_connector(DnsResolver &resolver) {
         continue;
       }
       auto base = std::make_unique<SocketStream>(std::move(socket));
-      if (key.scheme != "https") return base;
+      if (key.scheme != "https") return base;  // "http" and "h2c" are both plain TCP
       net_stage("TLS handshake");
-      auto tls = TlsStream::open(*base, key.host, attempt_error, timeout_ms);
+      auto tls = TlsStream::open(*base, key.host, attempt_error, timeout_ms, allow_h2 && http2_enabled());
       if (!tls) {
         {
           std::string code = classify_message(attempt_error);
@@ -272,6 +289,7 @@ ConnectionPool::Connector make_connector(DnsResolver &resolver) {
         bool write_all(const uint8_t *d, size_t n, std::string &e) override { return tls->write_all(d, n, e); }
         bool read_some(uint8_t *o, size_t c, size_t &g, std::string &e) override { return tls->read_some(o, c, g, e); }
         bool alive() const override { return tls->alive(); }
+        std::string negotiated_protocol() const override { return tls->negotiated_protocol(); }
       };
       auto bound = std::make_unique<Bound>();
       bound->under = std::move(base);
