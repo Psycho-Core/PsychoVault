@@ -18,6 +18,7 @@
 #include "../runtime/vault/Psycho_vault_service.hpp"
 #include "../runtime/apphost/Psycho_apphost.hpp"
 #include "../platform/Psycho_own_fetch.hpp"
+#include "../platform/Psycho_message_queue.hpp"
 #include "../platform/Psycho_net_errors.hpp"
 #include "../platform/Psycho_nettest.hpp"
 #include "../platform/Psycho_tls_policy.hpp"
@@ -487,17 +488,7 @@ struct Session {
     std::lock_guard lock(mutex);
     if (stopping)
       return;
-    auto tag = j.str("tag");
-    if (tag == "resize" || tag == "scroll") {
-      for (auto &queued : outgoing)
-        if (queued.str("tag") == tag) {
-          queued = std::move(j);
-          return;
-        }
-    }
-    if (outgoing.size() >= 1024)
-      return;
-    outgoing.push_back(std::move(j));
+    push_coalescing(outgoing, std::move(j));
     changed.notify_all();
   }
   void note(const std::string &subsystem, const std::string &message) {
@@ -5794,8 +5785,9 @@ static void paint(HWND hwnd) {
                  double(std::max(0L, ps.rcPaint.bottom - ps.rcPaint.top))};
   const auto draw_started = std::chrono::steady_clock::now();
   b->draw(canvas);
+  const auto draw_finished = std::chrono::steady_clock::now();
   g_draw_us.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::steady_clock::now() - draw_started).count()));
+      draw_finished - draw_started).count()));
   BITMAPINFO bi{};
   bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
   bi.bmiHeader.biWidth = canvas.width;
@@ -5818,7 +5810,24 @@ static void paint(HWND hwnd) {
   GdiFlush();
   const double elapsed = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - paint_started).count();
+  const auto dwm_started = std::chrono::steady_clock::now();
   DwmFlush();
+  {
+    const auto done = std::chrono::steady_clock::now();
+    auto ms = [](std::chrono::steady_clock::duration d) {
+      return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
+    };
+    static std::atomic<int> slow_paints_logged{0};
+    if (ms(done - paint_started) >= 120 && slow_paints_logged.load() < 40) {
+      slow_paints_logged.fetch_add(1);
+      b->profile.append_error_log("perf: slow paint " + std::to_string(ms(done - paint_started)) + " ms (draw " +
+                                  std::to_string(ms(draw_finished - draw_started)) + ", blit " +
+                                  std::to_string(ms(dwm_started - draw_finished)) + ", DwmFlush " +
+                                  std::to_string(ms(done - dwm_started)) + ") window " + std::to_string(b->width) + "x" +
+                                  std::to_string(b->height) + " dirty " + std::to_string(ps.rcPaint.right - ps.rcPaint.left) +
+                                  "x" + std::to_string(ps.rcPaint.bottom - ps.rcPaint.top));
+    }
+  }
   g_paint_us.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - paint_started).count()));
   ++b->compositor_presented_frames;
@@ -5856,8 +5865,21 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   else if (msg == WM_TIMER) g_timer_ticks.fetch_add(1);
   g_last_message_tick.store(GetTickCount());
   g_in_message.store(msg);
+  const auto message_started = std::chrono::steady_clock::now();
   const LRESULT result = wndproc_inner(hwnd, msg, wp, lp);
   g_in_message.store(0);
+  // A message that keeps the window from answering is the lag a person feels. Record the slow ones (at most
+  // 40 per run) in the profile's error log so a report of "it is laggy" arrives with numbers.
+  const long long took_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - message_started).count();
+  static std::atomic<int> slow_logged{0};
+  if (took_ms >= 100 && msg != WM_PAINT && slow_logged.load() < 40) {
+    if (Browser *b = browser(hwnd)) {
+      slow_logged.fetch_add(1);
+      b->profile.append_error_log("perf: window message 0x" + [&] { char t[16]; snprintf(t, sizeof t, "%x", unsigned(msg)); return std::string(t); }() +
+                                  " took " + std::to_string(took_ms) + " ms");
+    }
+  }
   return result;
 }
 static LRESULT wndproc_inner(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -5873,6 +5895,16 @@ static LRESULT wndproc_inner(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
     SetTimer(hwnd, 1, 16, nullptr);
+    {
+      HDC screen = GetDC(nullptr);
+      const int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 0;
+      const int hz = screen ? GetDeviceCaps(screen, VREFRESH) : 0;
+      if (screen) ReleaseDC(nullptr, screen);
+      b->profile.append_error_log("perf: start screen " + std::to_string(GetSystemMetrics(SM_CXSCREEN)) + "x" +
+                                  std::to_string(GetSystemMetrics(SM_CYSCREEN)) + " dpi " + std::to_string(dpi) +
+                                  " refresh " + std::to_string(hz) + " cores " +
+                                  std::to_string(std::thread::hardware_concurrency()) + " version " + PSYCHO_VAULT_VERSION);
+    }
     return 0;
   }
   case WM_SIZE: {

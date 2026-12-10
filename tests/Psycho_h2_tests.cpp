@@ -2,6 +2,7 @@
 // text), and the HTTP/2 client engine against scripted server frames. The server side of every script is written
 // by hand from RFC 9113, independently of the client code under test.
 #include "../platform/Psycho_h2.hpp"
+#include "../platform/Psycho_message_queue.hpp"
 #include "Psycho_hpack_fixtures.hpp"
 #include <iostream>
 #include <random>
@@ -616,6 +617,36 @@ int run_h2_tests(int &shared) {
       c.forget(id);
     }
     CHECK(c.usable() && c.active_streams() == 0);
+  }
+
+  // ---- The renderer command queue: a flood of pointer moves must not bury a click (found when the app was
+  // reported laggy with buttons that did nothing: moves were queued one by one and clicks were refused when full).
+  {
+    auto msg = [](const char *tag, int n = 0) {
+      Json j = Json::make_object();
+      j.set("tag", tag);
+      j.set("n", double(n));
+      return j;
+    };
+    std::deque<Json> q;
+    for (int i = 0; i < 5000; ++i) CHECK(push_coalescing(q, msg("pointermove", i)));
+    CHECK(q.size() == 1 && q.back().num("n") == 4999);
+    CHECK(push_coalescing(q, msg("pointerdown")) && push_coalescing(q, msg("pointermove", 1)) && push_coalescing(q, msg("pointerup")));
+    CHECK(q.size() == 4 && q[0].str("tag") == "pointermove" && q[1].str("tag") == "pointerdown" && q[3].str("tag") == "pointerup");
+    // resize and scroll keep only the latest, wherever they sit.
+    push_coalescing(q, msg("resize", 1));
+    push_coalescing(q, msg("key"));
+    push_coalescing(q, msg("resize", 2));
+    int resizes = 0;
+    for (auto &m : q) if (m.str("tag") == "resize") { ++resizes; CHECK(m.num("n") == 2); }
+    CHECK(resizes == 1);
+    // A full queue gives up an old move for a click, and refuses only when there is nothing to give up.
+    std::deque<Json> full;
+    for (int i = 0; i < 8; ++i) push_coalescing(full, msg(i % 2 ? "pointermove" : "key", i), 8);
+    CHECK(full.size() == 8 && push_coalescing(full, msg("pointerdown"), 8) && full.back().str("tag") == "pointerdown");
+    std::deque<Json> keys;
+    for (int i = 0; i < 4; ++i) push_coalescing(keys, msg("key", i), 4);
+    CHECK(!push_coalescing(keys, msg("key", 9), 4) && keys.size() == 4);
   }
   return 0;
 }
